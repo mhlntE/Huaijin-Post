@@ -64,7 +64,7 @@ class ServiceTest(V2Case):
 
     def test_SVC_01_script_entry_and_invalid_inputs(self):
         self.assertTrue(self.run_post("--help")["commands"])
-        self.assertEqual(self.run_post("--version"), {"ok": True, "schema": 4, "version": "0.4.1"})
+        self.assertEqual(self.run_post("--version"), {"ok": True, "schema": 4, "version": "0.5.0"})
         self.assertFalse(self.home.exists())
         self.init()
         self.assertEqual(self.run_post("policy-test", "mail", 0, 0)["decision"], "notify")

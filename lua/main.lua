@@ -1,10 +1,10 @@
-local version = "0.4.1"
+local version = "0.5.0"
 local schema = 4
 local upgradeable = { [2] = true, [3] = true }
 local station_providers = {antigravity = true, ["claude-code"] = true, dsh = true,
     ["workbuddy-code"] = true, ["grok-build"] = true, ["claude-cage-code"] = true, ["zcode-cli"] = true}
 local station_fixed_model = {["claude-cage-code"] = true, ["zcode-cli"] = true}
-local mcp_providers = {workbuddy = true, ["claude-desktop"] = true, zcode = true, ["claude-cage"] = true,
+local desktop_providers = {workbuddy = true, ["claude-desktop"] = true, zcode = true, ["claude-cage"] = true,
     ["antigravity-desktop"] = true, ["dsh-desktop"] = true, ["grok-desktop"] = true}
 
 local commands = {
@@ -17,6 +17,8 @@ local commands = {
     "pickup-ack <mail-ref> <nonce> <receipt-code>", "status <mail-ref>", "inspect <mail-ref>",
     "cli <title> <model> [initial-task]", "station <provider> <title> <absolute-entry> [model]",
     "station-resume <thread-id> <absolute-entry>", "mcp <provider> <title> [absolute-new-folder-for-claude-cage]",
+    "gui <platform> <title> <scope> <native-id>", "gui-app <platform> <title>", "gui-status",
+    "gui-cage <cage-absolute-exe> <absolute-workspace> <native-id> <desktop-terminal-id> <request-id> --authorize",
     "serve [interval-ms]", "tick", "health", "stop", "agent-guide", "policy-test <mail|binding> [age-ms] [attempts]",
 }
 
@@ -299,10 +301,11 @@ return function(args)
     end
 
     local C = require("common")
-    if command == "platforms" then
+    if command == "platforms" or command == "gui-status" then
         arity(args, 1)
         C.need(flag, "operator_required")
         if hj.database_open then assert_operator(C, flag, config(C)) end
+        if command == "gui-status" then return require("gui_status").get() end
         C.need(type(hj.platforms) == "function", "platforms_unavailable")
         local candidates = hj.platforms()
         C.need(type(candidates) == "table" and candidates ~= hj.null, "platforms_unavailable")
@@ -365,13 +368,39 @@ return function(args)
         end },
         mcp = { 3, 4, true, function(cfg)
             C.need(flag, "operator_required")
-            C.need(mcp_providers[args[2]], "unsupported_provider")
+            C.need(desktop_providers[args[2]], "unsupported_provider")
             endpoint_title(C, cfg, args[3])
             if args[4] then
                 C.need(args[2] == "claude-cage", "mcp_folder_not_allowed")
                 endpoint_path(C, args[4], "invalid_cage_folder")
             end
             return require("mcp").run(cfg, args[2], args[3], args[4])
+        end },
+        gui = { 5, 5, true, function(cfg)
+            C.need(flag, "operator_required")
+            C.need(desktop_providers[args[2]], "unsupported_provider")
+            endpoint_title(C, cfg, args[3])
+            return require("gui").run(cfg, args[2], args[3], args[4], args[5])
+        end },
+        ["gui-app"] = { 3, 3, true, function(cfg)
+            C.need(flag, "operator_required")
+            C.need(desktop_providers[args[2]], "unsupported_provider")
+            endpoint_title(C, cfg, args[3])
+            return require("gui_app").run(cfg, args[2], args[3])
+        end },
+        ["gui-cage"] = { 7, 7, true, function(cfg)
+            C.need(flag, "operator_required")
+            C.need(args[7] == "--authorize", "cage_authorization_required")
+            endpoint_path(C, args[2], "invalid_cage_executable")
+            C.need(absolute_workspace(C, args[3]) == cfg.workspace, "cage_workspace_mismatch")
+            local result = require("cage_gui").run(table.unpack(args, 2))
+            C.need(type(result) == "table" and result.record_eligible == false, "cage_invalid_evidence")
+            local state = result.state
+            C.need(state == "accepted" or state == "turn_observed" or state == "unknown", "cage_invalid_evidence")
+            return {
+                state = state, record_eligible = false, reason = C.errcode(result.reason),
+                turn_id = state == "turn_observed" and result.turn_id or nil,
+            }
         end },
         inspect = { 2, 2, true, function() return S.mail_status(M.status(args[2], true)) end },
         serve = { 1, 2, true, function(cfg) return S.serve(cfg, C.integer(args[2] or 1000, 100, 60000)) end },

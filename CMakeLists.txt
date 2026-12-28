@@ -24,7 +24,7 @@ if(CMAKE_HOST_WIN32 AND DEFINED CMAKE_C_COMPILER AND
     endif()
 endif()
 
-project(huaijin-post VERSION 0.4.1 LANGUAGES C)
+project(huaijin-post VERSION 0.5.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -75,7 +75,7 @@ target_include_directories(hjpost PRIVATE src/v2)
 target_link_libraries(hjpost PRIVATE hjpost_deps)
 if(WIN32)
     target_sources(hjpost PRIVATE src/v2/cage.c)
-    target_link_libraries(hjpost PRIVATE bcrypt shell32 advapi32 ws2_32)
+    target_link_libraries(hjpost PRIVATE bcrypt shell32 advapi32 ws2_32 wintrust crypt32)
     enable_language(RC)
     set(icon_build_dir "${CMAKE_CURRENT_BINARY_DIR}/hjpost-resources")
     set(icon_script "${icon_build_dir}/hjpost.rc")
@@ -118,9 +118,13 @@ endif()
 
 set(hjpost_lua_scripts
     lua/bridge.lua
+    lua/cage_gui.lua
     lua/cli.lua
     lua/codex.lua
     lua/common.lua
+    lua/gui.lua
+    lua/gui_app.lua
+    lua/gui_status.lua
     lua/hosts.lua
     lua/mail.lua
     lua/main.lua
@@ -169,7 +173,7 @@ if(BUILD_TESTING)
         if(CMAKE_HOST_WIN32 AND WIN32)
             list(APPEND hjpost_v2_tests test_v2_host test_v2_mail test_v2_registry test_v2_service)
         else()
-            message(STATUS "Native Codex host integration tests (V2–V4) require Windows")
+            message(STATUS "Native Codex host integration tests (V2–V5) require Windows")
         endif()
         hjpost_add_unittest(V2-unittest V2 300 ${hjpost_v2_tests})
 
@@ -183,10 +187,58 @@ if(BUILD_TESTING)
                 SKIP_REGULAR_EXPRESSION "OK \\(skipped=[0-9]+\\)")
         endif()
         hjpost_add_unittest(V4-protocol-unittest V4 180 test_v4_bridge test_v4_provider test_v4_mcp)
+        hjpost_add_unittest(V5-bridge-unittest V5 120 test_v5_bridge)
+        set_tests_properties(V5-bridge-unittest PROPERTIES
+            FAIL_REGULAR_EXPRESSION "OK [(]skipped=[1-9][0-9]*[)]")
+        hjpost_add_unittest(V5-grok-unittest V5 120 test_v5_grok)
+        set_tests_properties(V5-grok-unittest PROPERTIES
+            FAIL_REGULAR_EXPRESSION "OK [(]skipped=[1-9][0-9]*[)]")
         hjpost_add_unittest(V4-storage-unittest V4 120 test_v4_writer test_v4_reads)
         set_tests_properties(V4-storage-unittest PROPERTIES
             FAIL_REGULAR_EXPRESSION "OK [(]skipped=[1-9][0-9]*[)]")
         if(CMAKE_HOST_WIN32 AND WIN32)
+            hjpost_add_unittest(V5-gui-protocol-unittest V5 180 test_v5_gui test_v5_gui_app test_v5_status)
+            set_property(TEST V5-gui-protocol-unittest APPEND PROPERTY
+                ENVIRONMENT "HJPOST_V5_EXE=$<TARGET_FILE:hjpost>")
+            set_property(TEST V5-gui-protocol-unittest APPEND PROPERTY REQUIRED_FILES
+                "$<TARGET_FILE_DIR:hjpost>/lua/gui.lua"
+                "$<TARGET_FILE_DIR:hjpost>/lua/gui_app.lua"
+                "$<TARGET_FILE_DIR:hjpost>/lua/gui_status.lua")
+            set_tests_properties(V5-gui-protocol-unittest PROPERTIES
+                FAIL_REGULAR_EXPRESSION "OK [(]skipped=[1-9][0-9]*[)]")
+            hjpost_add_unittest(V5-antigravity-unittest V5 120 test_v5_antigravity)
+            set_tests_properties(V5-antigravity-unittest PROPERTIES
+                FAIL_REGULAR_EXPRESSION "OK [(]skipped=[1-9][0-9]*[)]")
+            hjpost_add_unittest(V5-cage-gui-unittest V5 120 test_v5_cage_gui)
+            set_property(TEST V5-cage-gui-unittest APPEND PROPERTY REQUIRED_FILES
+                "$<TARGET_FILE_DIR:hjpost>/lua/cage_gui.lua")
+            set_tests_properties(V5-cage-gui-unittest PROPERTIES
+                FAIL_REGULAR_EXPRESSION "OK [(]skipped=[1-9][0-9]*[)]")
+            # Keep the supported Node releases aligned with tools/dsh/package.json.
+            find_program(HJPOST_DSH_NODE NAMES node NO_CACHE)
+            set(hjpost_dsh_node_version "")
+            if(HJPOST_DSH_NODE)
+                execute_process(COMMAND "${HJPOST_DSH_NODE}" --version
+                    TIMEOUT 5
+                    RESULT_VARIABLE hjpost_dsh_node_result
+                    OUTPUT_VARIABLE hjpost_dsh_node_output
+                    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+                if(hjpost_dsh_node_result STREQUAL "0" AND
+                   hjpost_dsh_node_output MATCHES "^v([0-9]+[.][0-9]+[.][0-9]+)$")
+                    set(hjpost_dsh_node_version "${CMAKE_MATCH_1}")
+                endif()
+            endif()
+            if((hjpost_dsh_node_version VERSION_GREATER_EQUAL "24.22.3" AND
+                hjpost_dsh_node_version VERSION_LESS "25") OR
+                hjpost_dsh_node_version VERSION_GREATER_EQUAL "26.13.1")
+                hjpost_add_unittest(V5-dsh-unittest V5 120 test_v5_dsh)
+                set_property(TEST V5-dsh-unittest APPEND PROPERTY
+                    ENVIRONMENT "HJPOST_TEST_NODE=${HJPOST_DSH_NODE}")
+                set_tests_properties(V5-dsh-unittest PROPERTIES
+                    FAIL_REGULAR_EXPRESSION "OK [(]skipped=[1-9][0-9]*[)]")
+            else()
+                message(STATUS "V5 DSH unittest requires Node.js 24.22.3–24.x or 26.13.1 and later")
+            endif()
             hjpost_add_unittest(V4-adapter-unittest V4 240 test_v4_adapter test_v4_station test_v4_platforms)
             hjpost_add_unittest(V4-hub-unittest V4 180 test_v4_hub)
             hjpost_add_unittest(V4-cage-unittest V4 180 test_v4_cage)
@@ -205,6 +257,6 @@ if(BUILD_TESTING)
         endif()
 
     else()
-        message(STATUS "Python 3.9 or newer is required to register V2–V4 unittest in CTest")
+        message(STATUS "Python 3.9 or newer is required to register V2–V5 unittest in CTest")
     endif()
 endif()

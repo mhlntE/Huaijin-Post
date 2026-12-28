@@ -8,11 +8,14 @@
 #include "codex_win.h"
 #include <bcrypt.h>
 #include <cJSON.h>
+#include <softpub.h>
+#include <wincrypt.h>
+#include <wintrust.h>
 
 enum { CLIENT_ARGS = 24, CLIENT_LIMIT = 8 * 1024 * 1024, MCP_LIMIT = 1024 * 1024,
        MAX_WAIT_MS = 150000, PIPE_CHUNK = 8192, ENV_CAP = 48 };
 
-typedef enum { AGY, CLAUDE, CAGE_CLAUDE, DSH, CODEBUDDY, GROK, ZCODE } client_kind;
+typedef enum { AGY, CLAUDE, CAGE_CLAUDE, CAGE_GUI, DSH, CODEBUDDY, GROK, ZCODE } client_kind;
 
 typedef struct {
     const char *name;
@@ -53,6 +56,7 @@ static const client_policy policies[] = {
     {"antigravity", L"agy.exe", agy_args, "--conversation", AGY},
     {"claude-code", L"claude.exe", claude_args, "--resume", CLAUDE},
     {"claude-cage-code", L"cage.exe", cage_claude_args, "--resume", CAGE_CLAUDE},
+    {"claude-cage-gui", L"cage.exe", NULL, NULL, CAGE_GUI},
     {"dsh", L"dsh.cmd", dsh_args, "--session-id", DSH},
     {"workbuddy-code", L"codebuddy.cmd", codebuddy_args, "--resume", CODEBUDDY},
     {"grok-build", L"grok.exe", grok_args, "--resume", GROK},
@@ -164,10 +168,71 @@ static bool take_argument(const client_request *request, size_t *index, const ch
     return true;
 }
 
+static bool lower_hex(const char *text, size_t length)
+{
+    return strspn(text, "0123456789abcdef") == length;
+}
+
+static bool cage_uuid(const char *text)
+{
+    return valid_session_id(text, CAGE_GUI) && text[14] == '4' &&
+           strchr("89ab", text[19]) != NULL && strpbrk(text, "ABCDEF") == NULL;
+}
+
+static bool cage_gui_path(const char *path, const char *prefix, const char *suffix)
+{
+    const size_t prefix_length = strlen(prefix);
+    const size_t suffix_length = strlen(suffix);
+    if (strlen(path) != prefix_length + 36u + suffix_length ||
+        strncmp(path, prefix, prefix_length) != 0 ||
+        strcmp(path + prefix_length + 36u, suffix) != 0) return false;
+    char identity[37];
+    memcpy(identity, path + prefix_length, 36u);
+    identity[36] = 0;
+    return cage_uuid(identity);
+}
+
+static bool cage_gui_body(const client_request *request)
+{
+    if (request->input_length == 0 || request->input_length > 256 ||
+        strchr(request->input, '\\') != NULL) return false;
+    cJSON *body = cJSON_ParseWithLengthOpts(request->input, request->input_length + 1, NULL, 1);
+    const char *request_id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body, "request_id"));
+    const char *text = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body, "text"));
+    const char *const bind = "HJPOST/1 BIND ";
+    const char *const mail = "HJPOST/1 MAIL ";
+    const size_t prefix_length = strlen(bind);
+    const bool valid = cJSON_IsObject(body) && cJSON_GetArraySize(body) == 2 &&
+        request_id != NULL && cage_uuid(request_id) && text != NULL &&
+        strlen(text) == prefix_length + 32u &&
+        (strncmp(text, bind, prefix_length) == 0 || strncmp(text, mail, prefix_length) == 0) &&
+        lower_hex(text + prefix_length, 32u);
+    cJSON_Delete(body);
+    return valid;
+}
+
+static bool cage_gui_arguments(const client_request *request)
+{
+    size_t next = 0;
+    if (!take_argument(request, &next, "agent") || !take_argument(request, &next, "request") ||
+        request->argc < 6u) return false;
+    const char *method = request->args[next++];
+    const char *path = request->args[next++];
+    if (!take_argument(request, &next, "--scope") || !take_argument(request, &next, "local")) return false;
+    if (strcmp(method, "GET") == 0) {
+        return next == request->argc && request->input_length == 0 &&
+               cage_gui_path(path, "/api/cli/sessions/", "");
+    }
+    return strcmp(method, "POST") == 0 &&
+           cage_gui_path(path, "/api/mobile/cli/sessions/", "/messages") &&
+           take_argument(request, &next, "--input") && take_argument(request, &next, "-") &&
+           next == request->argc && cage_gui_body(request);
+}
 static bool verify_arguments(const client_request *request)
 {
     size_t next = 0;
     const client_policy *policy = request->policy;
+    if (policy->kind == CAGE_GUI) return cage_gui_arguments(request);
     for (size_t index = 0; policy->fixed[index] != NULL; index++) {
         if (!take_argument(request, &next, policy->fixed[index])) return false;
     }
@@ -223,6 +288,7 @@ static const char *parse_request(lua_State *L, client_request *request)
         !read_wait(L, 7, false, &request->timeout) ||
         (request->policy->kind == CLAUDE && request->model == NULL) ||
         ((request->policy->kind == DSH || request->policy->kind == CAGE_CLAUDE ||
+          request->policy->kind == CAGE_GUI ||
           request->policy->kind == ZCODE) && request->model != NULL) || !read_arguments(L, request)) {
         return "client_invalid";
     }
@@ -278,6 +344,35 @@ static bool cage_cli_entry(const wchar_t *path)
     return (size_t)(end - parent) == length && _wcsnicmp(parent, resources, length) == 0;
 }
 
+static bool signed_cage_gui(const wchar_t *path)
+{
+    WINTRUST_FILE_INFO file = {.cbStruct = sizeof(file), .pcwszFilePath = path};
+    WINTRUST_DATA trust = {
+        .cbStruct = sizeof(trust),
+        .dwUIChoice = WTD_UI_NONE,
+        .fdwRevocationChecks = WTD_REVOKE_NONE,
+        .dwUnionChoice = WTD_CHOICE_FILE,
+        .pFile = &file,
+        .dwStateAction = WTD_STATEACTION_VERIFY,
+        .dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE,
+    };
+    GUID policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    bool valid = false;
+    if (WinVerifyTrust(NULL, &policy, &trust) == ERROR_SUCCESS) {
+        CRYPT_PROVIDER_DATA *provider = WTHelperProvDataFromStateData(trust.hWVTStateData);
+        CRYPT_PROVIDER_SGNR *signer = provider != NULL ?
+            WTHelperGetProvSignerFromChain(provider, 0, FALSE, 0) : NULL;
+        if (signer != NULL && signer->csCertChain != 0 && signer->pasCertChain != NULL) {
+            wchar_t name[64];
+            const DWORD length = CertGetNameStringW(signer->pasCertChain[0].pCert,
+                CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, name, (DWORD)(sizeof(name) / sizeof(name[0])));
+            valid = length != 0 && wcscmp(name, L"LI SHI HAO") == 0;
+        }
+    }
+    trust.dwStateAction = WTD_STATEACTION_CLOSE;
+    (void)WinVerifyTrust(NULL, &policy, &trust);
+    return valid;
+}
 static bool node_script(const wchar_t *path)
 {
     const wchar_t *name = file_name(path);
@@ -1054,10 +1149,12 @@ static const char *run_adapter(const hj_runtime *runtime, const client_request *
     const bool use_attachment = request->policy->kind == ZCODE;
     const bool use_node = use_attachment || (request->policy->kind == CODEBUDDY && node_script(entry));
     if ((use_attachment || !use_node) && _wcsicmp(file_name(entry), request->policy->entry) != 0) goto finish;
-    if (request->policy->kind == CAGE_CLAUDE && !cage_cli_entry(entry)) goto finish;
+    if ((request->policy->kind == CAGE_CLAUDE || request->policy->kind == CAGE_GUI) &&
+        !cage_cli_entry(entry)) goto finish;
     const bool use_shell = !use_node && cmd_path(entry);
     if (use_shell && !safe_shell_path(entry)) goto finish;
-    if (!direct_file(entry) || !directory_path(cwd)) {
+    if (!direct_file(entry) || !directory_path(cwd) ||
+        (request->policy->kind == CAGE_GUI && !signed_cage_gui(entry))) {
         error = "client_unavailable";
         goto finish;
     }

@@ -604,6 +604,8 @@ static const char *permitted_module(const char *name, size_t length)
         {"common", "common.lua"}, {"service", "service.lua"}, {"registry", "registry.lua"},
         {"mail", "mail.lua"}, {"codex", "codex.lua"}, {"cli", "cli.lua"}, {"hosts", "hosts.lua"},
         {"bridge", "bridge.lua"}, {"provider", "provider.lua"}, {"station", "station.lua"}, {"mcp", "mcp.lua"},
+        {"gui", "gui.lua"}, {"gui_app", "gui_app.lua"}, {"gui_status", "gui_status.lua"},
+        {"cage_gui", "cage_gui.lua"},
     };
     for (size_t index = 0; index < sizeof(modules) / sizeof(modules[0]); index++) {
         if (length == strlen(modules[index].name) && memcmp(name, modules[index].name, length) == 0) {
@@ -804,7 +806,7 @@ static const char *configure_home(hj_runtime *runtime, const char *explicit_home
         return NULL;
     }
     const bool initializing = strcmp(command, "init") == 0;
-    const bool inspecting = strcmp(command, "platforms") == 0;
+    const bool inspecting = strcmp(command, "platforms") == 0 || strcmp(command, "gui-status") == 0;
     runtime->db_mode = initializing ? HJ_DB_INIT : inspecting ? HJ_DB_INSPECT :
                        strcmp(command, "upgrade") == 0 ? HJ_DB_UPGRADE : HJ_DB_OPEN;
     if (status == DIR_MISSING) {
@@ -842,15 +844,17 @@ static int execute(int argc, char **argv)
     } else if (strcmp(command, "--version") == 0) {
         command = "version";
     }
-    const bool mcp_command = strcmp(command, "mcp") == 0;
-    if (command_index == 0 && (mcp_command || strcmp(command, "upgrade") == 0 ||
-                               strcmp(command, "platforms") == 0)) {
+    const bool stdio_command = strcmp(command, "mcp") == 0 || strcmp(command, "gui") == 0 ||
+                               strcmp(command, "gui-app") == 0;
+    if (command_index == 0 && (stdio_command || strcmp(command, "upgrade") == 0 ||
+                               strcmp(command, "platforms") == 0 || strcmp(command, "gui-status") == 0 ||
+                               strcmp(command, "gui-cage") == 0)) {
         return report_error(stdout, "operator_required");
     }
-    FILE *error_stream = mcp_command ? stderr : stdout;
+    FILE *error_stream = stdio_command ? stderr : stdout;
     hj_runtime runtime = {
         .exe_dir = directory_of_executable(), .thread_id = environment("CODEX_THREAD_ID"),
-        .mcp_requested = mcp_command,
+        .mcp_requested = stdio_command,
 #ifndef _WIN32
         .lock_fd = -1,
 #endif

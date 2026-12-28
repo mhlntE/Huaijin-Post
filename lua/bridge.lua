@@ -78,12 +78,43 @@ local endpoint_query = [[
     FROM bridge_endpoints e LEFT JOIN managed_hosts h ON h.thread_id = e.thread_id
 ]]
 
+local function scoped_kind(kind)
+    return kind == "gui" or kind == "widget"
+end
+
 local function supported(platform, kind)
-    return (kind == "station" and station_platform[platform]) or (kind == "mcp" and mcp_platform[platform])
+    return (kind == "station" and station_platform[platform])
+        or ((kind == "mcp" or scoped_kind(kind)) and mcp_platform[platform])
+end
+
+local function scoped_id(value)
+    return type(value) == "string" and #value <= 160 and value:match("^[A-Za-z0-9_.:-]+$") ~= nil
+end
+
+-- The non-token prefix separates scoped endpoints from legacy model and MCP IDs.
+local function pack_pair(prefix, first, second)
+    return prefix .. #first .. ":" .. first .. second
+end
+
+local function unpack_pair(value, prefix, max_first)
+    if type(value) ~= "string" or value:sub(1, #prefix) ~= prefix then return end
+    local length, data = value:sub(#prefix + 1):match("^([1-9][0-9]?[0-9]?):(.+)$")
+    local bytes = tonumber(length)
+    if not bytes or bytes > max_first or #data <= bytes then return end
+    return data:sub(1, bytes), data:sub(bytes + 1)
+end
+
+local function kind_prefix(kind)
+    return "@" .. kind .. ":"
 end
 
 local function check_metadata(row)
     C.need(row.host_platform == row.platform and supported(row.platform, row.kind), "bridge_origin_conflict")
+    if scoped_kind(row.kind) then
+        local scope, native = unpack_pair(row.native_id, kind_prefix(row.kind), 96)
+        C.need(scope and scoped_id(native) and pcall(C.token, scope), "bridge_origin_conflict")
+        row.scope, row.native_id = scope, native
+    end
 end
 
 local function endpoint(thread_id)
@@ -99,13 +130,14 @@ end
 local function context(row, epoch)
     return {
         thread_id = row.thread_id, platform = row.platform, kind = row.kind, title = row.title,
-        model = row.model, native_id = row.native_id, epoch = epoch,
+        model = row.model, native_id = row.native_id, epoch = epoch, scope = row.scope,
     }
 end
 
 local function same_endpoint(row, ctx)
     return row and row.platform == ctx.platform and row.kind == ctx.kind
         and row.native_id == ctx.native_id and row.model == ctx.model and row.title == ctx.title
+        and row.scope == ctx.scope
 end
 
 local function require_lease(ctx, now)
@@ -116,11 +148,41 @@ local function require_lease(ctx, now)
     return row
 end
 
-function B.attach(platform, kind, title, model, native_id)
-    C.need(supported(platform, kind),
-        "bridge_unsupported_platform")
+local function validate_title(title)
     C.need(type(title) == "string" and #title <= 1024 and utf8.len(title)
         and title:find("[^%s]") and not title:find("[%z\1-\31\127]"), "bridge_invalid_title")
+end
+
+local function create_worker(platform, kind, title, model, key)
+    local id, epoch, now = uuid(), hj.random(), hj.now()
+    C.need(not C.one([[
+        SELECT 1 FROM managed_hosts WHERE thread_id = ?
+        UNION ALL SELECT 1 FROM registry_roster WHERE thread_id = ?
+    ]], id, id), "bridge_thread_conflict")
+    hj.sql("INSERT INTO managed_hosts(thread_id, platform, kind, title, created) VALUES (?, ?, ?, ?, ?)",
+        id, platform, kind, title, now)
+    hj.sql([[
+        INSERT INTO bridge_endpoints(thread_id, platform, native_id, model, epoch,
+            lease_generation, leased_from, lease_until) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+    ]], id, platform, key, model, epoch, now, now + lease_ms)
+    return context(endpoint(id), epoch)
+end
+
+local function reopen_worker(row)
+    local now = hj.now()
+    C.need(not row.epoch or row.lease_until <= now, "bridge_worker_active")
+    C.need(row.lease_generation < math.maxinteger, "bridge_generation_exhausted")
+    local epoch = hj.random()
+    hj.sql([[
+        UPDATE bridge_endpoints SET epoch = ?, lease_generation = lease_generation + 1,
+            leased_from = ?, lease_until = ? WHERE thread_id = ?
+    ]], epoch, now, now + lease_ms, row.thread_id)
+    return context(row, epoch)
+end
+
+function B.attach(platform, kind, title, model, native_id)
+    C.need(not scoped_kind(kind) and supported(platform, kind), "bridge_unsupported_platform")
+    validate_title(title)
     if kind == "mcp" then
         C.need(model == nil and native_id == nil, "bridge_invalid_connection")
         native_id = hj.random()
@@ -133,20 +195,24 @@ function B.attach(platform, kind, title, model, native_id)
     return C.tx(function()
         C.need(not C.one("SELECT 1 FROM bridge_endpoints WHERE platform = ? AND native_id = ?", platform, native_id),
             "bridge_native_conflict")
-        local id, epoch, now = uuid(), hj.random(), hj.now()
-        C.need(not C.one([[
-            SELECT 1 FROM managed_hosts WHERE thread_id = ?
-            UNION ALL SELECT 1 FROM registry_roster WHERE thread_id = ?
-        ]], id, id), "bridge_thread_conflict")
-        hj.sql("INSERT INTO managed_hosts(thread_id, platform, kind, title, created) VALUES (?, ?, ?, ?, ?)",
-            id, platform, kind, title, now)
-        hj.sql([[
-            INSERT INTO bridge_endpoints(thread_id, platform, native_id, model, epoch,
-                lease_generation, leased_from, lease_until) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
-        ]], id, platform, native_id, model, epoch, now, now + lease_ms)
-        return context({
-            thread_id = id, platform = platform, kind = kind, title = title, model = model, native_id = native_id,
-        }, epoch)
+        return create_worker(platform, kind, title, model, native_id)
+    end)
+end
+
+function B.attach_gui(platform, kind, title, scope, native_id)
+    C.need(scoped_kind(kind) and supported(platform, kind), "bridge_unsupported_platform")
+    validate_title(title)
+    scope = C.token(scope)
+    C.need(scoped_id(native_id), "bridge_invalid_connection")
+    local key = pack_pair(kind_prefix(kind), scope, native_id)
+    return C.tx(function()
+        local row = C.one(endpoint_query .. " WHERE e.platform = ? AND e.native_id = ?", platform, key)
+        if not row then return create_worker(platform, kind, title, nil, key) end
+        check_metadata(row)
+        C.need(row.kind == kind and row.scope == scope and row.native_id == native_id, "bridge_origin_conflict")
+        C.need(kind == "gui", "bridge_native_conflict")
+        C.need(row.title == title, "bridge_endpoint_mismatch")
+        return reopen_worker(row)
     end)
 end
 
@@ -161,15 +227,7 @@ function B.reopen(ctx)
     return C.tx(function()
         local row = endpoint(ctx.thread_id)
         C.need(same_endpoint(row, ctx) and row.kind == "station", "bridge_station_unavailable")
-        local now = hj.now()
-        C.need(not row.epoch or row.lease_until <= now, "bridge_worker_active")
-        C.need(row.lease_generation < math.maxinteger, "bridge_generation_exhausted")
-        local epoch = hj.random()
-        hj.sql([[
-            UPDATE bridge_endpoints SET epoch = ?, lease_generation = lease_generation + 1,
-                leased_from = ?, lease_until = ? WHERE thread_id = ?
-        ]], epoch, now, now + lease_ms, row.thread_id)
-        return context(row, epoch)
+        return reopen_worker(row)
     end)
 end
 
@@ -302,7 +360,8 @@ local pending_dispatch = [[
     WHERE w.thread_id = ? AND w.claimed_lease IS NULL AND w.discarded = 0 AND
 ]] .. linked_dispatch
 
-function B.next(ctx, defer_locked)
+function B.next(ctx, defer_locked, expected_ref)
+    if expected_ref ~= nil then C.ref(expected_ref) end
     -- Idle workers can observe the queue through WAL without competing for its writer lock.
     local pending = retry_busy(function()
         local worker = require_lease(ctx, hj.now())
@@ -315,6 +374,8 @@ function B.next(ctx, defer_locked)
         local rows = hj.sql("SELECT o.*, w.serial " .. pending_dispatch .. " ORDER BY w.serial LIMIT 32", worker.thread_id)
         for _, row in ipairs(rows) do
             if valid_outbox(row) then
+                -- An exact claim still has to respect the first eligible FIFO item.
+                if expected_ref and row.ref ~= expected_ref then return nil end
                 hj.sql("UPDATE bridge_work SET claimed_lease = ? WHERE serial = ?",
                     worker.lease_generation, row.serial)
                 return "HJPOST/1 " .. notice_for[row.kind] .. " " .. row.ref
@@ -461,7 +522,7 @@ function B.record_recheck(ctx, ref, prepared, final)
     end, receipt_write_attempts)
 end
 
-function B.record(ctx, final, notice)
+local function record_challenge(ctx, final, notice, record)
     local proof = decode_final(final)
     C.need(proof, "bridge_proof_invalid")
     C.need(not hj.stopping(), "bridge_stopping")
@@ -472,12 +533,48 @@ function B.record(ctx, final, notice)
         local worker = require_lease(ctx, now)
         local event = challenge_event(worker.thread_id, proof, notice, now)
         C.need(event and claimed_notice(worker.thread_id, notice, worker.lease_generation), "bridge_challenge_unavailable")
+        return record(worker, event, now)
+    end, receipt_write_attempts)
+end
+
+function B.record(ctx, final, notice)
+    return record_challenge(ctx, final, notice, function(worker, event, now)
+        C.need(worker.kind ~= "gui", "bridge_native_evidence_required")
         hj.sql([[
             INSERT INTO bridge_receipts(evidence_id, thread_id, issued_event, recorded_at)
             VALUES (?, ?, ?, ?) ON CONFLICT(issued_event) DO NOTHING
         ]], uuid(), worker.thread_id, event.id, now)
         return true
-    end, receipt_write_attempts)
+    end)
+end
+
+local gui_evidence_prefix = "@gui-proof:"
+
+local function native_evidence_part(value)
+    return type(value) == "string" and #value <= 256 and utf8.len(value)
+        and value:find("%S") and not value:find("[%z\1-\31\127]")
+end
+
+function B.record_gui(ctx, final, notice, native_id, turn_id, item_id)
+    C.need(scoped_id(native_id) and native_evidence_part(turn_id) and native_evidence_part(item_id),
+        "bridge_native_evidence_invalid")
+    local key = pack_pair(gui_evidence_prefix, turn_id, item_id)
+    return record_challenge(ctx, final, notice, function(worker, event, now)
+        C.need(worker.kind == "gui" and worker.native_id == native_id, "bridge_native_evidence_mismatch")
+        local previous = C.one([[
+            SELECT evidence_id, thread_id, issued_event FROM bridge_receipts
+            WHERE evidence_id = ? OR issued_event = ?
+        ]], key, event.id)
+        if previous then
+            C.need(previous.thread_id == worker.thread_id and previous.issued_event == event.id
+                and previous.evidence_id == key, "bridge_native_evidence_reused")
+        else
+            hj.sql([[
+                INSERT INTO bridge_receipts(evidence_id, thread_id, issued_event, recorded_at) VALUES (?, ?, ?, ?)
+            ]], key, worker.thread_id, event.id, now)
+        end
+        return true
+    end)
 end
 
 function B.prove(thread_id, final, notice, issued_at)
@@ -496,6 +593,11 @@ function B.prove(thread_id, final, notice, issued_at)
             WHERE thread_id = ? AND issued_event = ? AND recorded_at >= ? AND recorded_at <= ?
         ]], thread_id, event.id, issued_at, now)
         if not receipt then return nil end
+        if worker.kind == "gui" then
+            local turn, item = unpack_pair(receipt.evidence_id, gui_evidence_prefix, 256)
+            if not native_evidence_part(turn) or not native_evidence_part(item) then return nil end
+            return {turn_id = turn, item_id = item, source = "gui"}
+        end
         return {
             turn_id = "local-" .. worker.kind .. "-" .. receipt.evidence_id,
             item_id = "receipt-" .. receipt.evidence_id, source = worker.kind,

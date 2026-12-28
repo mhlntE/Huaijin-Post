@@ -1,0 +1,15 @@
+{
+  "display_name": "HuaiJin Post Antigravity Desktop",
+  "description": "Submit one fixed notice to an approved existing Antigravity App conversation.",
+  "command": "powershell.exe",
+  "args": [
+    "-NoLogo",
+    "-NoProfile",
+    "-NonInteractive",
+    "-File",
+    "<适配脚本的绝对路径>",
+    "-ConfigPath",
+    "<私有配置文件的绝对路径>"
+  ],
+  "restart_policy": "never"
+}

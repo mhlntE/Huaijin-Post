@@ -193,14 +193,21 @@ local function refresh(cfg)
     return attempt, count
 end
 
+local bridge_sources = {
+    station = {wake = "station_queue", receipt = "station_client"},
+    mcp = {wake = "mcp_pull_queue", receipt = "mcp_response"},
+    gui = {wake = "gui_pull_queue", receipt = "native_gui"},
+    widget = {wake = "widget_pull_queue", receipt = "widget_response"},
+}
+
 local function annotate_mail_status(mail, endpoint)
     if endpoint then
         mail.target_platform = endpoint.platform
         mail.target_kind = endpoint.kind
-        mail.wake_source = endpoint.kind == "mcp" and "mcp_pull_queue" or "station_queue"
-        if mail.state == "acknowledged" then
-            mail.receipt_source = endpoint.kind == "mcp" and "mcp_response" or "station_client"
-        end
+        local sources = bridge_sources[endpoint.kind]
+        C.need(sources, "bridge_origin_conflict")
+        mail.wake_source = sources.wake
+        if mail.state == "acknowledged" then mail.receipt_source = sources.receipt end
     else
         mail.target_platform = "codex"
         mail.wake_source = "codex_queue"
@@ -466,7 +473,7 @@ local function queued_wakes(ctx, managed)
     return hj.sql([[
         SELECT o.ref, o.kind, o.created FROM outbox o LEFT JOIN managed_hosts h ON o.target = h.thread_id
         WHERE (o.state = 'queued_local' OR (o.state = 'held' AND (o.updated <= ? OR o.updated > ?)))
-            AND COALESCE(h.kind IN ('station', 'mcp'), 0) = ?
+            AND COALESCE(h.kind IN ('station', 'mcp', 'gui', 'widget'), 0) = ?
         ORDER BY (o.state = 'held'), o.updated, o.ref LIMIT ?
     ]], ctx.mode == "tick" and now or now - held_interval, now, managed, wake_batch)
 end

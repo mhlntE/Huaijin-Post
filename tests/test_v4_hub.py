@@ -37,8 +37,134 @@ class HubTest(V2Case):
             self.skipTest("published V3 runtime not available")
         return legacy
 
+    def synthetic_stdio_install(self):
+        installation = self.base / "stdio entry fixture"
+        lua = installation / "lua"
+        lua.mkdir(parents=True)
+        binary = installation / self.exe.name
+        shutil.copy2(self.exe, binary)
+        modules = ("mcp", "gui", "gui_app", "gui_status", "cage_gui")
+        for module in modules:
+            (lua / f"{module}.lua").write_text(f"return '{module}'", encoding="utf-8")
+        (lua / "main.lua").write_text('''
+return function(args)
+    local command, scenario = args[2], args[3]
+    if command == "gui-status" then
+        if scenario == "try-protocol" then hj.mcp_mode() end
+        local items = hj.database_open and hj.sql("SELECT value FROM settings") or hj.array()
+        return {module = require("gui_status"), opened = hj.database_open, items = items}
+    end
+    if command == "gui-cage" then
+        if scenario == "try-protocol" then hj.mcp_mode() end
+        return {module = require("cage_gui"), opened = hj.database_open}
+    end
+    if scenario == "before" then error("synthetic_before", 0) end
+    hj.mcp_mode()
+    local module = command == "gui-app" and "gui_app" or command
+    hj.emit(hj.json({jsonrpc = "2.0", id = 1, result = require(module)}))
+    if scenario == "after" then error("synthetic_after", 0) end
+end
+''', encoding="utf-8")
+        return binary
+
+    def seed_stdio_database(self):
+        self.home.mkdir()
+        with closing(sqlite3.connect(self.home / "post.sqlite3")) as database, database:
+            database.execute("CREATE TABLE settings(value TEXT NOT NULL)")
+            database.execute("INSERT INTO settings VALUES ('synthetic')")
+            database.execute("PRAGMA user_version=4")
+
+    def test_V5_gui_stdio_commands_use_the_existing_mcp_stream_boundary(self):
+        executable = self.synthetic_stdio_install()
+
+        def stdio(command, *args):
+            return subprocess.run(self.command("--operator", command, *args, executable=executable),
+                                  cwd=self.base, env=self.child_env(), input="", encoding="utf-8",
+                                  capture_output=True, timeout=12)
+
+        for command in ("mcp", "gui", "gui-app"):
+            with self.subTest(command=command, state="missing database"):
+                self.assertEqual(self.run_post(command, executable=executable, ok=False)["error"],
+                                 "operator_required")
+                result = stdio(command)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(json.loads(result.stderr)["error"], "database_unavailable")
+        self.assertFalse(self.home.exists())
+        self.seed_stdio_database()
+        for command in ("mcp", "gui", "gui-app"):
+            with self.subTest(command=command, state="running"):
+                name = command.replace("-", "_")
+                expected_frame = {"jsonrpc": "2.0", "id": 1, "result": name}
+
+                ok = stdio(command)
+                self.assertEqual(ok.returncode, 0, ok.stderr)
+                self.assertEqual(ok.stderr, "")
+                self.assertEqual([json.loads(line) for line in ok.stdout.splitlines()], [expected_frame])
+
+                for state in ("before", "after"):
+                    bad = stdio(command, state)
+                    self.assertEqual(bad.returncode, 1)
+                    self.assertEqual(json.loads(bad.stderr)["error"], f"synthetic_{state}")
+                    expected = [expected_frame] if state == "after" else []
+                    self.assertEqual([json.loads(line) for line in bad.stdout.splitlines()], expected)
+
+    def test_V5_gui_status_is_an_operator_only_read_only_cli(self):
+        executable = self.synthetic_stdio_install()
+        self.assertEqual(self.run_post("gui-status", executable=executable, ok=False)["error"],
+                         "operator_required")
+        self.assertEqual(self.run_post("--operator", "gui-status", executable=executable), {
+            "ok": True, "module": "gui_status", "opened": False, "items": [],
+        })
+        self.assertFalse(self.home.exists())
+        self.seed_stdio_database()
+        before = {file.name: file.read_bytes() for file in self.home.iterdir()}
+        self.assertEqual(self.run_post("--operator", "gui-status", executable=executable), {
+            "ok": True, "module": "gui_status", "opened": True, "items": [{"value": "synthetic"}],
+        })
+        self.assertEqual(self.run_post("--operator", "gui-status", "try-protocol",
+                                       executable=executable, ok=False)["error"], "mcp_mode_denied")
+        self.assertEqual({file.name: file.read_bytes() for file in self.home.iterdir()}, before)
+
+    def test_V5_gui_cage_uses_the_operator_database_and_ordinary_json(self):
+        executable = self.synthetic_stdio_install()
+        self.assertEqual(self.run_post("gui-cage", executable=executable, ok=False)["error"],
+                         "operator_required")
+        self.assertEqual(self.run_post("--operator", "gui-cage", executable=executable, ok=False)["error"],
+                         "database_unavailable")
+        self.assertFalse(self.home.exists())
+        self.seed_stdio_database()
+        with closing(sqlite3.connect(self.home / "post.sqlite3")) as database, database:
+            database.execute("PRAGMA user_version=3")
+        self.assertEqual(self.run_post("--operator", "gui-cage", executable=executable, ok=False)["error"],
+                         "upgrade_required")
+        with closing(sqlite3.connect(self.home / "post.sqlite3")) as database, database:
+            database.execute("PRAGMA user_version=4")
+        self.assertEqual(self.run_post("--operator", "gui-cage", executable=executable), {
+            "ok": True, "module": "cage_gui", "opened": True,
+        })
+        self.assertEqual(self.run_post("--operator", "gui-cage", "try-protocol",
+                                       executable=executable, ok=False)["error"], "mcp_mode_denied")
+
+    def test_V5_gui_cage_requires_the_bound_operator_and_explicit_authorization(self):
+        operator = thread_id(9)
+        self.run_post("--operator", "init", self.workspace, "Project", "isolated", "--local-only",
+                      thread=operator)
+        absent_client = self.base / "absent Cage fixture.exe"
+        command = ("--operator", "gui-cage", absent_client, self.workspace,
+                   "fixture-native", "fixture-terminal", "fixture-request")
+        for test_thread, permission, error in (
+            (thread_id(10), "--authorize", "operator_mismatch"),
+            (operator, "--approve", "cage_authorization_required"),
+        ):
+            with self.subTest(error=error):
+                result = self.run_post(*command, permission, thread=test_thread, ok=False)
+                self.assertEqual(result["error"], error)
+        self.assertFalse(absent_client.exists())
+        self.assertEqual(self.calls(), [])
+
     def test_V3_07_local_only_initializes_and_ticks_without_codex(self):
-        self.assertEqual(self.run_post("--version"), {"ok": True, "version": "0.4.1", "schema": 4})
+        self.assertEqual(self.run_post("--version"), {"ok": True, "version": "0.5.0", "schema": 4})
         home_args = ("init", self.workspace, "Project", "isolated")
         missing_codex = {"HJPOST_CODEX": str(self.base / "absent codex.exe")}
         self.assertEqual(self.run_post(*home_args, "--local-only", env=missing_codex)["schema"], 4)

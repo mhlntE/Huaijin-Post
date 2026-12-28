@@ -20,15 +20,16 @@ MANIFEST = "tools/public-files.txt"
 SOURCE_REQUIRED = {"README.md", MANIFEST, "tools/release.py"}
 RUNTIME_FILES = {"README.md", "tools/codex_probe.py", "tools/codex_roster.py"}
 ICON_DIGESTS = {
-    "assets/hjpost.png": "b5c053b9ac22975ca3bdf7d851088f31f35ac40368d210a4a559198f35726e58",
-    "assets/hjpost.ico": "461a7946e81d42629439349f9576520759d09dcef23610d6c65ea661056591f0",
+    "assets/hjpost.png": "6f4ddd5e5b8b42ea82ff415e71c0a5005544f625f5c5da1b431582c5a7120b43",
+    "assets/hjpost.ico": "45d3823e71fbf3c80c714294e19e834f61814752213bd0f99013f65f953dfb51",
 }
 ICON_RESOURCE = "src/v2/hjpost.rc"
 ICON_RESOURCE_DECLARATION = b'1 ICON "hjpost.ico"\n'
 RUNTIME_LUA = {
     f"lua/{name}.lua"
     for name in (
-        "bridge", "cli", "codex", "common", "hosts", "mail", "main", "mcp", "policy",
+        "bridge", "cage_gui", "cli", "codex", "common", "gui", "gui_app", "gui_status",
+        "hosts", "mail", "main", "mcp", "policy",
         "provider", "registry", "service", "station",
     )
 }
@@ -42,7 +43,30 @@ NATIVE_BUILD_FILES = {
 NATIVE_REGRESSION_FILES = {
     "tests/test_v4_idle.py", "tests/test_v4_reads.py", "tests/test_v4_service_contention.py",
     "tests/test_v4_writer.py",
+    "tests/test_v5_bridge.py", "tests/test_v5_cage_gui.py", "tests/test_v5_gui.py",
+    "tests/test_v5_gui_app.py", "tests/test_v5_status.py",
 }
+PLATFORM_BUNDLES = (
+    (
+        {
+            "tools/antigravity/antigravity-desktop-sidecar.ps1",
+            "tools/antigravity/antigravity-desktop.config.example.json",
+            "tools/antigravity/antigravity-desktop.integration.md",
+            "tools/antigravity/antigravity-desktop.sidecar.example.json",
+        },
+        {"tests/test_v5_antigravity.py"},
+    ),
+    (
+        {
+            "tools/dsh/index.mjs", "tools/dsh/native-proof.mjs", "tools/dsh/post-pipe.mjs",
+            "tools/dsh/seat.mjs", "tools/dsh/package.json", "tools/dsh/README.md",
+        },
+        {"tools/dsh/adapter.test.mjs", "tests/test_v5_dsh.py"},
+    ),
+    ({"tools/grok/grok_cloud.py"}, {"tests/test_v5_grok.py"}),
+)
+PLATFORM_RUNTIME_FILES = {name for runtime, _ in PLATFORM_BUNDLES for name in runtime}
+PLATFORM_FILES = {name for runtime, source_only in PLATFORM_BUNDLES for name in runtime | source_only}
 DEPENDENCY_CACHE = (".local", "v2", "deps", "archives")
 DEPENDENCY_DIGEST = {"SHA256": sha256, "SHA3_256": sha3_256}
 DEPENDENCY_NAMES = {"cJSON-1.7.19.tar.gz", "lua-5.5.1.tar.gz", "sqlite-amalgamation-3550000.zip"}
@@ -50,7 +74,7 @@ DEPENDENCY_PIN = re.compile(
     r'(?m)^[ \t]*hjpost_fetch_dependency\("\$\{cache\}"\s+"https://[^"]+"\s+'
     r'"([A-Za-z0-9_.-]+)"\s+(SHA256|SHA3_256)\s+"([0-9a-f]{64})"'
 )
-ROOT_FILES = SOURCE_REQUIRED | RUNTIME_FILES | RUNTIME_LUA | ICON_DIGESTS.keys() | {
+ROOT_FILES = SOURCE_REQUIRED | RUNTIME_FILES | RUNTIME_LUA | PLATFORM_FILES | ICON_DIGESTS.keys() | {
     ".gitattributes", ".gitignore", "BDD.md", "CMakeLists.txt", "LICENSE",
     V2_BUILD_RULES, V2_NOTICES, ICON_RESOURCE, "tests/v2_fixture.py",
 }
@@ -305,8 +329,10 @@ def scan_member(name, content):
 
 
 def has_native_sources(names):
-    return V2_BUILD_RULES in names or V2_NOTICES in names or bool(ICON_DIGESTS.keys() & names) or any(
-        name.startswith(("src/v2/", "lua/")) for name in names
+    return (
+        V2_BUILD_RULES in names or V2_NOTICES in names or bool(ICON_DIGESTS.keys() & names)
+        or not PLATFORM_FILES.isdisjoint(names)
+        or any(name.startswith(("src/v2/", "lua/")) for name in names)
     )
 
 
@@ -333,7 +359,7 @@ def collect_sources(root):
     if not SOURCE_REQUIRED <= listed:
         raise ReleaseError("incomplete-manifest", "manifest")
     if has_native_sources(listed):
-        missing = (NATIVE_BUILD_FILES | NATIVE_REGRESSION_FILES) - listed
+        missing = (NATIVE_BUILD_FILES | NATIVE_REGRESSION_FILES | PLATFORM_FILES) - listed
         if missing:
             raise ReleaseError("incomplete-manifest", min(missing))
     scan_text(MANIFEST, manifest)
@@ -512,10 +538,13 @@ def build_legacy_runtime(files, scratch):
 def build_runtime(root, files, offline):
     if not RUNTIME_FILES <= files.keys():
         raise ReleaseError("incomplete-manifest", "runtime files")
-    scratch = directory_path(root, [".local", "v41", "package"], "runtime build", create=True)
+    scratch = directory_path(root, [".local", "v5", "package"], "runtime build", create=True)
     if has_native_sources(files):
         binaries = build_v2_runtime(root, files, scratch, offline)
-        runtime_files = RUNTIME_FILES | RUNTIME_LUA | {V2_NOTICES} | ICON_DIGESTS.keys()
+        runtime_files = (
+            RUNTIME_FILES | RUNTIME_LUA | {V2_NOTICES} | ICON_DIGESTS.keys()
+            | PLATFORM_RUNTIME_FILES
+        )
     else:
         binaries = build_legacy_runtime(files, scratch)
         runtime_files = RUNTIME_FILES
