@@ -37,6 +37,7 @@ def final_turn(number, final, notice=None, *, status="completed", phase="final_a
 
 class V2Case(unittest.TestCase):
     fixture_dir = "hub"
+    fixture_epoch = "v2"
     maxDiff = None
 
     def setUp(self):
@@ -45,7 +46,7 @@ class V2Case(unittest.TestCase):
         self.exe = Path(configured or ROOT / ".local" / "build" / filename).resolve()
         if not self.exe.is_file():
             self.skipTest(f"V2 binary missing: {self.exe}")
-        area = (ROOT / ".local" / "v2" / self.fixture_dir).resolve()
+        area = (ROOT / ".local" / self.fixture_epoch / self.fixture_dir).resolve()
         if not area.is_relative_to(ROOT):
             raise RuntimeError("V2 fixture directory must be inside the project")
         area.mkdir(parents=True, exist_ok=True)
@@ -109,11 +110,11 @@ class V2Case(unittest.TestCase):
             env.update(overrides)
         return env
 
-    def command(self, *args):
-        return [str(self.exe), "--home", str(self.home), *map(str, args)]
+    def command(self, *args, executable=None):
+        return [str(executable or self.exe), "--home", str(self.home), *map(str, args)]
 
-    def run_post(self, *args, thread=None, ok=True, env=None):
-        completed = subprocess.run(self.command(*args), cwd=self.base,
+    def run_post(self, *args, thread=None, ok=True, env=None, executable=None):
+        completed = subprocess.run(self.command(*args, executable=executable), cwd=self.base,
                                    env=self.child_env(thread, env), capture_output=True,
                                    encoding="utf-8", timeout=25)
         actual_success = completed.returncode == 0
@@ -160,10 +161,29 @@ def fake_codex(args):
     if args != ["app-server", "--stdio"]:
         return 11
 
+    standalone = None
+    thread_scope = {}
+    turn_notice = None
+
+    def emit(event):
+        print(json.dumps(event), flush=True)
+
     for line in sys.stdin:
         request = json.loads(line)
+        method = request.get("method")
+        if method is None and standalone and request.get("id") == "synthetic-tool-result":
+            result = request["result"]
+            assert result["success"] and len(result["contentItems"]) == 1
+            final = json.loads(result["contentItems"][0]["text"])["final"]
+            turn = final_turn(1, final, turn_notice)
+            state = current()
+            state["turns"][standalone] = [turn]
+            updated = state_path.with_suffix(".fake-next")
+            updated.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+            updated.replace(state_path)
+            emit({"method": "turn/completed", "params": thread_scope | {"turn": turn}})
+            continue
         record(request)
-        method = request["method"]
         if method == "initialized":
             continue
         params = request.get("params", {})
@@ -174,6 +194,30 @@ def fake_codex(args):
             continue
         if method == "initialize":
             result = {"serverInfo": {"name": "synthetic-codex", "version": "1"}}
+        elif method == "thread/start" and state.get("standalone"):
+            standalone = state["standalone"]
+            thread_scope["threadId"] = standalone
+            result = {"thread": {"id": standalone, "cwd": params["cwd"], "ephemeral": False, "turns": []},
+                      "cwd": params["cwd"], "model": params["model"], "approvalPolicy": "on-request",
+                      "sandbox": {"type": "readOnly"}}
+        elif method == "thread/name/set" and standalone:
+            assert params["threadId"] == standalone
+            result = {}
+        elif method == "turn/start" and standalone:
+            assert params["threadId"] == standalone and len(params["input"]) == 1
+            turn_notice = params["input"][0]["text"]
+            assert turn_notice.startswith("HJPOST/1 BIND ")
+            partial_turn = final_turn(1, "synthetic pending", turn_notice, status="inProgress")
+            partial_turn["items"].pop()
+            emit({"id": request["id"], "result": {"turn": partial_turn}})
+            tool_args = {"operation": "confirm", "args": [turn_notice.removeprefix("HJPOST/1 BIND ")]}
+            tool = {"id": "synthetic-cli-call", "type": "dynamicToolCall", "status": "inProgress",
+                    "tool": "hjpost", "arguments": tool_args}
+            scope = thread_scope | {"turnId": partial_turn["id"]}
+            emit({"method": "item/started", "params": scope | {"item": tool}})
+            emit({"id": "synthetic-tool-result", "method": "item/tool/call",
+                  "params": scope | {"callId": tool["id"], "tool": tool["tool"], "arguments": tool_args}})
+            continue
         elif method == "thread/list":
             rows = state["threads"]
             start = int(params.get("cursor") or 0)
@@ -193,7 +237,7 @@ def fake_codex(args):
             result = {"data": turn["items"] if turn else [], "nextCursor": None}
         else:
             return 12
-        print(json.dumps({"id": request["id"], "result": result}), flush=True)
+        emit({"id": request["id"], "result": result})
     return 0
 
 

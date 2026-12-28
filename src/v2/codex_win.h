@@ -23,12 +23,12 @@ typedef struct {
     size_t start, end;
 } host_buffer;
 
-static void close_handle(HANDLE *handle) {
+static inline void close_handle(HANDLE *handle) {
     if (*handle && *handle != INVALID_HANDLE_VALUE) CloseHandle(*handle);
     *handle = NULL;
 }
 
-static wchar_t *wide_text(const char *text) {
+static inline wchar_t *wide_text(const char *text) {
     if (!text) return NULL;
     int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, NULL, 0);
     if (!count) return NULL;
@@ -40,7 +40,7 @@ static wchar_t *wide_text(const char *text) {
     return wide;
 }
 
-static char *utf8_text(const wchar_t *wide) {
+static inline char *utf8_text(const wchar_t *wide) {
     int count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, NULL, 0, NULL, NULL);
     if (!count) return NULL;
     char *text = malloc((size_t)count);
@@ -51,7 +51,7 @@ static char *utf8_text(const wchar_t *wide) {
     return text;
 }
 
-static wchar_t *system_file(const wchar_t *name) {
+static inline wchar_t *system_file(const wchar_t *name) {
     wchar_t directory[MAX_PATH];
     UINT count = GetSystemDirectoryW(directory, MAX_PATH);
     if (!count || count >= MAX_PATH) return NULL;
@@ -62,7 +62,7 @@ static wchar_t *system_file(const wchar_t *name) {
 }
 
 /* Absolute local disk paths, including Win32 extended-length drive syntax. */
-static bool absolute_path(const wchar_t *path) {
+static inline bool absolute_path(const wchar_t *path) {
     if (!path) return false;
     if (wcsncmp(path, L"\\\\?\\", 4) == 0) path += 4;
     const wchar_t drive = path[0];
@@ -70,7 +70,7 @@ static bool absolute_path(const wchar_t *path) {
            path[1] == L':' && (path[2] == L'\\' || path[2] == L'/');
 }
 
-static wchar_t *wide_env(const wchar_t *name, bool *defined) {
+static inline wchar_t *wide_env(const wchar_t *name, bool *defined) {
     SetLastError(ERROR_SUCCESS);
     DWORD count = GetEnvironmentVariableW(name, NULL, 0);
     *defined = count != 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND;
@@ -85,17 +85,17 @@ static wchar_t *wide_env(const wchar_t *name, bool *defined) {
     return value;
 }
 
-static bool regular_file(const wchar_t *path) {
+static inline bool regular_file(const wchar_t *path) {
     DWORD attrs = GetFileAttributesW(path);
     return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-static bool cmd_path(const wchar_t *path) {
+static inline bool cmd_path(const wchar_t *path) {
     const wchar_t *suffix = wcsrchr(path, L'.');
     return suffix && _wcsicmp(suffix, L".cmd") == 0;
 }
 
-static bool executable_path(const wchar_t *path) {
+static inline bool executable_path(const wchar_t *path) {
     if (!absolute_path(path) || wcschr(path, L'"')) return false;
     const wchar_t *suffix = wcsrchr(path, L'.');
     if (!suffix) return false;
@@ -106,14 +106,14 @@ static bool executable_path(const wchar_t *path) {
     return regular_file(path);
 }
 
-static wchar_t *join_path(const wchar_t *dir, const wchar_t *name) {
+static inline wchar_t *join_path(const wchar_t *dir, const wchar_t *name) {
     size_t size = wcslen(dir) + wcslen(name) + 2;
     wchar_t *combined = malloc(size * sizeof *combined);
     if (combined) swprintf(combined, size, L"%ls\\%ls", dir, name);
     return combined;
 }
 
-static wchar_t *append_quote(wchar_t *out, const wchar_t *text) {
+static inline wchar_t *append_quote(wchar_t *out, const wchar_t *text) {
     *out++ = L'"';
     size_t length = wcslen(text);
     wmemcpy(out, text, length);
@@ -123,7 +123,7 @@ static wchar_t *append_quote(wchar_t *out, const wchar_t *text) {
     return out;
 }
 
-static wchar_t *command_line(const wchar_t *program, const wchar_t *shell, const wchar_t *const args[]) {
+static inline wchar_t *command_line(const wchar_t *program, const wchar_t *shell, const wchar_t *const args[]) {
     size_t size = wcslen(program) + 3;
     if (shell) size += wcslen(shell) + 32;
     for (size_t i = 0; args[i]; i++) {
@@ -151,7 +151,7 @@ static wchar_t *command_line(const wchar_t *program, const wchar_t *shell, const
     return line;
 }
 
-static void host_close(host_child *child) {
+static inline void host_close(host_child *child) {
     close_handle(&child->input);
     close_handle(&child->output);
     if (child->process) WaitForSingleObject(child->process, 25);
@@ -161,7 +161,7 @@ static void host_close(host_child *child) {
     close_handle(&child->process);
 }
 
-static bool host_start(host_child *child, const wchar_t *program, const wchar_t *const args[]) {
+static inline bool host_start(host_child *child, const wchar_t *program, const wchar_t *const args[]) {
     bool ok = false;
     bool wrapped = cmd_path(program);
     wchar_t *shell = wrapped ? system_file(L"cmd.exe") : NULL;
@@ -226,7 +226,7 @@ done:
     return ok;
 }
 
-static DWORD remaining(ULONGLONG deadline) {
+static inline DWORD remaining(ULONGLONG deadline) {
     ULONGLONG now = GetTickCount64();
     return now >= deadline ? 0 : (DWORD)(deadline - now);
 }
@@ -239,11 +239,11 @@ typedef struct {
     char content[];
 } host_writer;
 
-static void writer_release(host_writer *writer) {
+static inline void writer_release(host_writer *writer) {
     if (InterlockedDecrement(&writer->owners) == 0) free(writer);
 }
 
-static DWORD WINAPI host_writer_main(LPVOID arg) {
+static inline DWORD WINAPI host_writer_main(LPVOID arg) {
     host_writer *writer = arg;
     DWORD count = 0;
     writer->ok = WriteFile(writer->output, writer->content, writer->size, &count, NULL) &&
@@ -253,27 +253,29 @@ static DWORD WINAPI host_writer_main(LPVOID arg) {
     return 0;
 }
 
-static host_io host_write(host_child *child, const char *text, size_t length, ULONGLONG deadline) {
-    if (!remaining(deadline)) return HOST_TIMEOUT;
-    if (length > UINT32_MAX) return HOST_IO;
+static inline host_writer *host_write_start(host_child *child, const char *text, size_t length, HANDLE *thread) {
+    if (length > UINT32_MAX) return NULL;
     host_writer *writer = calloc(1, sizeof *writer + length);
-    if (!writer) return HOST_IO;
+    if (!writer) return NULL;
     if (!DuplicateHandle(GetCurrentProcess(), child->input, GetCurrentProcess(), &writer->output,
                          0, FALSE, DUPLICATE_SAME_ACCESS)) {
         free(writer);
-        return HOST_IO;
+        return NULL;
     }
     writer->size = (DWORD)length;
     writer->owners = 2;
     memcpy(writer->content, text, length);
-    HANDLE thread = CreateThread(NULL, 0, host_writer_main, writer, 0, NULL);
-    if (!thread) {
+    *thread = CreateThread(NULL, 0, host_writer_main, writer, 0, NULL);
+    if (!*thread) {
         close_handle(&writer->output);
         free(writer);
-        return HOST_IO;
+        return NULL;
     }
-    DWORD wait = WaitForSingleObject(thread, remaining(deadline));
-    host_io outcome = HOST_IO;
+    return writer;
+}
+
+static inline host_io host_write_finish(host_child *child, host_writer *writer, HANDLE thread, DWORD wait) {
+    host_io outcome;
     if (wait == WAIT_OBJECT_0) outcome = writer->ok ? HOST_OK : HOST_IO;
     else {
         TerminateJobObject(child->job, 1);
@@ -285,24 +287,41 @@ static host_io host_write(host_child *child, const char *text, size_t length, UL
     return outcome;
 }
 
-static host_io host_read(host_child *child, char *out, size_t capacity, size_t *count, ULONGLONG deadline) {
+static inline host_io host_write(host_child *child, const char *text, size_t length, ULONGLONG deadline) {
+    if (!remaining(deadline)) return HOST_TIMEOUT;
+    HANDLE thread = NULL;
+    host_writer *writer = host_write_start(child, text, length, &thread);
+    if (!writer) return HOST_IO;
+    DWORD wait = WaitForSingleObject(thread, remaining(deadline));
+    return host_write_finish(child, writer, thread, wait);
+}
+
+static inline host_io host_pipe_poll(HANDLE pipe, char *out, size_t capacity, size_t *count) {
+    DWORD available = 0, read = 0;
+    if (!PeekNamedPipe(pipe, NULL, 0, NULL, &available, NULL)) {
+        DWORD error = GetLastError();
+        return error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED ? HOST_EOF : HOST_IO;
+    }
+    if (!available) return HOST_TIMEOUT;
+    DWORD limit = capacity < available ? (DWORD)capacity : available;
+    if (!ReadFile(pipe, out, limit, &read, NULL)) {
+        DWORD error = GetLastError();
+        return error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED ? HOST_EOF : HOST_IO;
+    }
+    *count = read;
+    return read ? HOST_OK : HOST_EOF;
+}
+
+static inline host_io host_read(host_child *child, char *out, size_t capacity, size_t *count, ULONGLONG deadline) {
     while (remaining(deadline)) {
-        DWORD available = 0, read = 0;
-        if (!PeekNamedPipe(child->output, NULL, 0, NULL, &available, NULL))
-            return GetLastError() == ERROR_BROKEN_PIPE ? HOST_EOF : HOST_IO;
-        if (available) {
-            DWORD limit = capacity < available ? (DWORD)capacity : available;
-            if (!ReadFile(child->output, out, limit, &read, NULL))
-                return GetLastError() == ERROR_BROKEN_PIPE ? HOST_EOF : HOST_IO;
-            *count = read;
-            return read ? HOST_OK : HOST_EOF;
-        }
+        host_io state = host_pipe_poll(child->output, out, capacity, count);
+        if (state != HOST_TIMEOUT) return state;
         Sleep(5);
     }
     return HOST_TIMEOUT;
 }
 
-static host_io host_line(host_child *child, host_buffer *buffer, char *line, size_t cap,
+static inline host_io host_line(host_child *child, host_buffer *buffer, char *line, size_t cap,
                          size_t *length, ULONGLONG deadline) {
     size_t total = 0;
     while (remaining(deadline)) {
@@ -329,7 +348,7 @@ static host_io host_line(host_child *child, host_buffer *buffer, char *line, siz
     return HOST_TIMEOUT;
 }
 
-static bool host_collect(const wchar_t *program, const wchar_t *const args[], char *output, size_t cap,
+static inline bool host_collect(const wchar_t *program, const wchar_t *const args[], char *output, size_t cap,
                          bool *launched) {
     host_child child = {0};
     if (!host_start(&child, program, args)) return false;

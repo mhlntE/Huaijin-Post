@@ -17,18 +17,38 @@ EXE_ARG = os.environ.get("HJPOST_TEST_EXE")
 if __name__ == "__main__" and not EXE_ARG and len(sys.argv) == 2:
     EXE_ARG = sys.argv.pop()
 EXE = Path(EXE_ARG).resolve(strict=True) if EXE_ARG else None
-WORK = Path(__file__).resolve().parents[1] / ".local" / "v2" / "core"
+WORK = Path(__file__).resolve().parents[1] / ".local" / "v3" / "core"
 WORK.mkdir(parents=True, exist_ok=True)
 
 MAIN = """
 return function(args)
+    local operator = args[1] == "--operator"
+    if operator then table.remove(args, 1) end
     local cmd = args[1]
     if cmd == "init" then
         hj.sql("BEGIN IMMEDIATE")
         hj.sql("CREATE TABLE IF NOT EXISTS sample(key TEXT PRIMARY KEY, value TEXT)")
-        hj.sql("PRAGMA user_version=2")
+        hj.sql("PRAGMA user_version=" .. hj.schema_version)
         hj.sql("COMMIT")
         return {home = hj.home, source = hj.home_source}
+    elseif cmd == "upgrade" then
+        if not operator or args[2] == "reject" then error("operator_mismatch", 0) end
+        hj.lock()
+        if args[2] == "noop" then return {schema = hj.schema_version, changed = false} end
+        local versions = hj.sql("PRAGMA user_version")
+        if versions[1].user_version == hj.schema_version then
+            return {schema = hj.schema_version, changed = false}
+        end
+        hj.sql("BEGIN IMMEDIATE")
+        hj.sql("CREATE TABLE migrated(ref TEXT PRIMARY KEY)")
+        hj.sql("PRAGMA user_version=" .. hj.schema_version)
+        if args[2] == "rollback" then error("upgrade_failed", 0) end
+        hj.sql("COMMIT")
+        return {schema = hj.schema_version, changed = true}
+    elseif cmd == "session-surface" then
+        return {available = type(hj.session_open) == "function" and type(hj.session_write) == "function"
+            and type(hj.session_read) == "function" and type(hj.session_close) == "function"
+            and type(hj.terminal_read) == "function" and type(hj.emit) == "function"}
     elseif cmd == "help" or cmd == "version" then
         return {source = hj.home_source, help = cmd}
     elseif cmd == "path" then
@@ -57,10 +77,11 @@ return function(args)
         return {}
     elseif cmd == "sandbox" then
         local ok = pcall(require, "../outside")
+        local suffix = pcall(require, "cli" .. string.char(0) .. "suffix")
         local seal = require("common")
         return {blocked = io == nil and os == nil and debug == nil and loadfile == nil
-            and dofile == nil and load == nil and package == nil and print == nil and not ok,
-            seal = seal, random = hj.random(), now = hj.now()}
+            and dofile == nil and load == nil and package == nil and print == nil and not ok and not suffix,
+            seal = seal, hosts = require("hosts"), cli = require("cli"), random = hj.random(), now = hj.now()}
     elseif cmd == "json" then
         return {value = hj.decode(args[2]), empty = hj.array()}
     elseif cmd == "json-stress" then
@@ -118,6 +139,8 @@ class RuntimeTests(unittest.TestCase):
         modules.mkdir()
         (modules / "main.lua").write_text(MAIN, encoding="utf-8")
         (modules / "common.lua").write_text("return 'bundled'", encoding="utf-8")
+        (modules / "hosts.lua").write_text("return 'bundled hosts'", encoding="utf-8")
+        (modules / "cli.lua").write_text("return 'bundled CLI'", encoding="utf-8")
         self.other_dir = self.root / "other origin"
         (self.other_dir / "lua").mkdir(parents=True)
         (self.other_dir / "lua" / "main.lua").write_text("error('cwd_hijack',0)", encoding="utf-8")
@@ -174,9 +197,16 @@ class RuntimeTests(unittest.TestCase):
         result = self.run_cli("sandbox")
         self.assertTrue(result["blocked"])
         self.assertEqual(result["seal"], "bundled")
+        self.assertEqual(result["hosts"], "bundled hosts")
+        self.assertEqual(result["cli"], "bundled CLI")
         self.assertRegex(result["random"], "^[0-9a-f]{32}$")
         self.assertGreater(result["now"], 1_700_000_000_000)
 
+    def test_schema_preview_uses_literal_home_path(self):
+        self.home = self.root / "mailbox #%2F 中文"
+        self.run_cli("init")
+        self.assertEqual(self.run_cli("read")["rows"], [])
+        self.assertTrue((self.home / "post.sqlite3").is_file())
     def test_transactions_errors_and_json(self):
         self.run_cli("init")
         first = self.run_cli("insert", "first", "quote ' here")
@@ -208,6 +238,69 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(output["array"], [])
         self.assertEqual(output["null"], None)
 
+    def seed_legacy_database(self, journal_mode="delete"):
+        self.home.mkdir()
+        source = self.home / "post.sqlite3"
+        with closing(sqlite3.connect(source)) as database, database:
+            database.execute(f"PRAGMA journal_mode={journal_mode}")
+            database.execute("CREATE TABLE sample(key TEXT PRIMARY KEY, value TEXT)")
+            database.execute("INSERT INTO sample VALUES ('legacy', 'committed')")
+            database.execute("PRAGMA user_version=2")
+        return source
+
+    def test_legacy_requires_explicit_upgrade(self):
+        source = self.seed_legacy_database()
+        before = source.read_bytes()
+        files_before = {file.name for file in self.home.iterdir()}
+        for command in ("read", "init", "try-lock"):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_cli(command, code=1)["error"], "upgrade_required")
+        self.assertEqual(self.run_cli("--operator", "read", code=1)["error"], "upgrade_required")
+        self.assertEqual(self.run_cli("upgrade", code=1)["error"], "operator_required")
+        self.assertEqual(source.read_bytes(), before)
+        self.assertEqual({file.name for file in self.home.iterdir()}, files_before)
+
+    def test_closed_legacy_wal_is_rejected_without_sidecars(self):
+        source = self.seed_legacy_database("wal")
+        before = {file.name: file.read_bytes() for file in self.home.iterdir()}
+        self.assertEqual(set(before), {source.name})
+        self.assertEqual(self.run_cli("read", code=1)["error"], "upgrade_required")
+        self.assertEqual({file.name for file in self.home.iterdir()}, set(before))
+        self.assertEqual(source.read_bytes(), before[source.name])
+    def test_live_version_is_read_from_wal(self):
+        source = self.seed_legacy_database("wal")
+        before = source.read_bytes()
+        with closing(sqlite3.connect(source)) as live:
+            live.execute("PRAGMA wal_autocheckpoint=0")
+            live.execute("INSERT INTO sample VALUES ('recent', 'committed in WAL')")
+            live.execute("PRAGMA user_version=3")
+            live.commit()
+            self.assertEqual(source.read_bytes(), before)
+            self.assertEqual(self.run_cli("read")["rows"], [
+                {"key": "legacy", "value": "committed"},
+                {"key": "recent", "value": "committed in WAL"},
+            ])
+
+    def test_legacy_upgrade_persistence_and_idempotency(self):
+        source = self.seed_legacy_database()
+        before = source.read_bytes()
+        self.assertEqual(self.run_cli("--operator", "upgrade", "reject", code=1)["error"], "operator_mismatch")
+        self.assertEqual(source.read_bytes(), before)
+        self.assertEqual(self.run_cli("--operator", "upgrade", "rollback", code=1)["error"], "upgrade_failed")
+        self.assertEqual(source.read_bytes(), before)
+        self.assertEqual(self.run_cli("--operator", "upgrade", "noop", code=1)["error"], "upgrade_incomplete")
+        self.assertEqual(source.read_bytes(), before)
+        self.assertFalse((self.home / "post.sqlite3-wal").exists())
+        self.assertEqual(self.run_cli("--operator", "upgrade"), {"ok": True, "schema": 3, "changed": True})
+        after = source.read_bytes()
+        self.assertEqual(self.run_cli("--operator", "upgrade"), {"ok": True, "schema": 3, "changed": False})
+        self.assertEqual(source.read_bytes(), after)
+        self.assertEqual(self.run_cli("read")["rows"], [{"key": "legacy", "value": "committed"}])
+
+    def test_session_registration(self):
+        self.run_cli("init")
+        self.assertTrue(self.run_cli("session-surface")["available"])
+
     def test_incompatible_database_is_not_changed(self):
         self.home.mkdir()
         source = self.home / "post.sqlite3"
@@ -233,6 +326,7 @@ class RuntimeTests(unittest.TestCase):
                     self.assertLess(time.monotonic(), deadline, "lock holder readiness")
                     time.sleep(0.05)
             self.assertEqual(self.run_cli("try-lock", code=1)["error"], "already_running")
+            self.assertEqual(self.run_cli("--operator", "upgrade", code=1)["error"], "already_running")
         finally:
             if child.poll() is None:
                 child.kill()

@@ -18,6 +18,7 @@
 !/src/v2/main.c
 !/src/v2/policy.c
 !/src/v2/runtime.h
+!/src/v2/session.c
 !/src/v2/store.c
 !/include/
 /include/*
@@ -35,6 +36,11 @@
 !/tests/test_v2_registry.py
 !/tests/test_v2_runtime.py
 !/tests/test_v2_service.py
+!/tests/test_v3_cli.py
+!/tests/test_v3_hosts.py
+!/tests/test_v3_pickup.py
+!/tests/test_v3_session.py
+!/tests/test_v3_upgrade.py
 !/tests/v2_fixture.py
 !/tools/
 /tools/*
@@ -48,6 +54,8 @@
 !/lua/main.lua
 !/lua/common.lua
 !/lua/codex.lua
+!/lua/cli.lua
+!/lua/hosts.lua
 !/lua/registry.lua
 !/lua/mail.lua
 !/lua/policy.lua

@@ -18,10 +18,15 @@ from zipfile import ZIP_STORED, ZipFile, ZipInfo
 MANIFEST = "tools/public-files.txt"
 SOURCE_REQUIRED = {"README.md", MANIFEST, "tools/release.py"}
 RUNTIME_FILES = {"README.md", "tools/codex_probe.py", "tools/codex_roster.py"}
-V2_LUA = {f"lua/{name}.lua" for name in ("codex", "common", "mail", "main", "policy", "registry", "service")}
+RUNTIME_LUA = {
+    f"lua/{name}.lua"
+    for name in ("cli", "codex", "common", "hosts", "mail", "main", "policy", "registry", "service")
+}
 V2_BUILD_RULES = "cmake/HuaijinDependencies.cmake"
 V2_NOTICES = "THIRD_PARTY.md"
-V2_BUILD_FILES = {V2_BUILD_RULES, V2_NOTICES, "CMakeLists.txt", "src/v2/main.c"} | V2_LUA
+NATIVE_BUILD_FILES = {
+    V2_BUILD_RULES, V2_NOTICES, "CMakeLists.txt", "src/v2/main.c", "src/v2/session.c",
+} | RUNTIME_LUA
 DEPENDENCY_CACHE = (".local", "v2", "deps", "archives")
 DEPENDENCY_DIGEST = {"SHA256": sha256, "SHA3_256": sha3_256}
 DEPENDENCY_NAMES = {"cJSON-1.7.19.tar.gz", "lua-5.5.1.tar.gz", "sqlite-amalgamation-3550000.zip"}
@@ -29,7 +34,7 @@ DEPENDENCY_PIN = re.compile(
     r'(?m)^[ \t]*hjpost_fetch_dependency\("\$\{cache\}"\s+"https://[^"]+"\s+'
     r'"([A-Za-z0-9_.-]+)"\s+(SHA256|SHA3_256)\s+"([0-9a-f]{64})"'
 )
-ROOT_FILES = SOURCE_REQUIRED | RUNTIME_FILES | V2_LUA | {
+ROOT_FILES = SOURCE_REQUIRED | RUNTIME_FILES | RUNTIME_LUA | {
     ".gitattributes", ".gitignore", "BDD.md", "CMakeLists.txt", "LICENSE",
     V2_BUILD_RULES, V2_NOTICES, "tests/v2_fixture.py",
 }
@@ -342,8 +347,8 @@ def verify_cmake_dependencies(root, staging, build_dir, files, dependencies):
 
 
 def build_v2_runtime(root, files, scratch, offline):
-    if not V2_BUILD_FILES <= files.keys():
-        raise ReleaseError("incomplete-manifest", "V2 runtime files")
+    if not NATIVE_BUILD_FILES <= files.keys():
+        raise ReleaseError("incomplete-manifest", "C23 and Lua runtime files")
     with tempfile.TemporaryDirectory(prefix="build-v2-", dir=scratch) as directory:
         staging = Path(directory)
         for name, content in files.items():
@@ -447,10 +452,10 @@ def build_legacy_runtime(files, scratch):
 def build_runtime(root, files, offline):
     if not RUNTIME_FILES <= files.keys():
         raise ReleaseError("incomplete-manifest", "runtime files")
-    scratch = directory_path(root, [".local", "v2", "package"], "runtime build", create=True)
+    scratch = directory_path(root, [".local", "v3", "package"], "runtime build", create=True)
     if V2_BUILD_RULES in files or V2_NOTICES in files or any(name.startswith(("src/v2/", "lua/")) for name in files):
         binaries = build_v2_runtime(root, files, scratch, offline)
-        runtime_files = RUNTIME_FILES | V2_LUA | {V2_NOTICES}
+        runtime_files = RUNTIME_FILES | RUNTIME_LUA | {V2_NOTICES}
     else:
         binaries = build_legacy_runtime(files, scratch)
         runtime_files = RUNTIME_FILES

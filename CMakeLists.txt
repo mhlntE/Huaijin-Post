@@ -24,7 +24,7 @@ if(CMAKE_HOST_WIN32 AND DEFINED CMAKE_C_COMPILER AND
     endif()
 endif()
 
-project(huaijin-post VERSION 0.2.0 LANGUAGES C)
+project(huaijin-post VERSION 0.3.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -66,6 +66,7 @@ set(hjpost_sources
     src/v2/main.c
     src/v2/policy.c
     src/v2/runtime.h
+    src/v2/session.c
     src/v2/store.c)
 add_executable(hjpost ${hjpost_sources})
 target_include_directories(hjpost PRIVATE src/v2)
@@ -80,8 +81,10 @@ elseif(MSVC)
 endif()
 
 set(hjpost_lua_scripts
+    lua/cli.lua
     lua/codex.lua
     lua/common.lua
+    lua/hosts.lua
     lua/mail.lua
     lua/main.lua
     lua/policy.lua
@@ -109,24 +112,37 @@ install(FILES THIRD_PARTY.md DESTINATION .)
 if(BUILD_TESTING)
     find_package(Python3 3.9 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
+        function(hjpost_add_unittest name label timeout)
+            set(test_temp "${CMAKE_CURRENT_SOURCE_DIR}/.local/v3/ctest/${name}")
+            file(MAKE_DIRECTORY "${test_temp}")
+            add_test(NAME "${name}"
+                COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v ${ARGN}
+                WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+            set_tests_properties("${name}" PROPERTIES
+                LABELS "${label}"
+                REQUIRED_FILES "$<TARGET_FILE:hjpost>;$<TARGET_FILE_DIR:hjpost>/lua/main.lua"
+                ENVIRONMENT "HJPOST_TEST_EXE=$<TARGET_FILE:hjpost>;HJPOST_TEST_LUA=;HJPOST_HOST_TEST_DRIVER=;HJPOST_OFFLINE=ON;TEMP=${test_temp};TMP=${test_temp};TMPDIR=${test_temp}"
+                TIMEOUT "${timeout}")
+        endfunction()
+
         set(hjpost_v2_tests test_v2_codex test_v2_policy test_v2_runtime)
         if(CMAKE_HOST_WIN32 AND WIN32)
             list(APPEND hjpost_v2_tests test_v2_host test_v2_mail test_v2_registry test_v2_service)
         else()
-            message(STATUS "V2 native Codex host tests require Windows; running the remaining V2 integration tests")
+            message(STATUS "Native Codex host integration tests (V2 and V3) require Windows")
         endif()
+        hjpost_add_unittest(V2-unittest V2 300 ${hjpost_v2_tests})
 
-        set(hjpost_test_tmp "${CMAKE_CURRENT_SOURCE_DIR}/.local/v2/ctest")
-        file(MAKE_DIRECTORY "${hjpost_test_tmp}")
-        add_test(NAME V2-unittest
-            COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v ${hjpost_v2_tests}
-            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/tests")
-        set_tests_properties(V2-unittest PROPERTIES
-            LABELS V2
-            REQUIRED_FILES "$<TARGET_FILE:hjpost>;$<TARGET_FILE_DIR:hjpost>/lua/main.lua"
-            ENVIRONMENT "HJPOST_TEST_EXE=$<TARGET_FILE:hjpost>;HJPOST_TEST_LUA=;HJPOST_HOST_TEST_DRIVER=;HJPOST_OFFLINE=ON;TEMP=${hjpost_test_tmp};TMP=${hjpost_test_tmp};TMPDIR=${hjpost_test_tmp}"
-            TIMEOUT 300)
+        if(CMAKE_HOST_WIN32 AND WIN32)
+            hjpost_add_unittest(V3-cli-unittest V3 240 test_v3_cli test_v3_session)
+            set_property(TEST V3-cli-unittest APPEND PROPERTY
+                REQUIRED_FILES "$<TARGET_FILE_DIR:hjpost>/lua/cli.lua")
+            hjpost_add_unittest(V3-pickup-unittest V3 180 test_v3_pickup test_v3_hosts)
+            hjpost_add_unittest(V3-upgrade-unittest V3 180 test_v3_upgrade)
+            set_tests_properties(V3-upgrade-unittest PROPERTIES
+                SKIP_REGULAR_EXPRESSION "OK \\(skipped=[0-9]+\\)")
+        endif()
     else()
-        message(STATUS "Python 3.9 or newer is required to register V2 unittest in CTest")
+        message(STATUS "Python 3.9 or newer is required to register V2 and V3 unittest in CTest")
     endif()
 endif()

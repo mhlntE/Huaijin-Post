@@ -45,6 +45,7 @@ typedef enum { DIR_PRESENT, DIR_MISSING, DIR_INVALID } directory_status;
 
 void hj_register_codex(lua_State *L);
 void hj_register_policy(lua_State *L);
+void hj_register_session(lua_State *L);
 
 static char module_cache;
 static char loading_module;
@@ -574,7 +575,7 @@ static const char *permitted_module(const char *name, size_t length)
 {
     static const struct { const char *name; const char *file; } modules[] = {
         {"common", "common.lua"}, {"service", "service.lua"}, {"registry", "registry.lua"},
-        {"mail", "mail.lua"}, {"codex", "codex.lua"},
+        {"mail", "mail.lua"}, {"codex", "codex.lua"}, {"cli", "cli.lua"}, {"hosts", "hosts.lua"},
     };
     for (size_t index = 0; index < sizeof(modules) / sizeof(modules[0]); index++) {
         if (length == strlen(modules[index].name) && memcmp(name, modules[index].name, length) == 0) {
@@ -667,6 +668,7 @@ static void register_hj(lua_State *L, hj_runtime *runtime)
     hj_register_json(L);
     hj_register_codex(L);
     hj_register_policy(L);
+    hj_register_session(L);
     lua_setglobal(L, "hj");
 }
 
@@ -692,6 +694,10 @@ static int run_lua(lua_State *L)
     }
     if (runtime->db != NULL && !sqlite3_get_autocommit(runtime->db)) {
         return hj_error(L, "transaction_open");
+    }
+    const char *database_error = hj_store_check_complete(runtime);
+    if (database_error != NULL) {
+        return hj_error(L, database_error);
     }
     lua_pushliteral(L, "ok");
     lua_pushboolean(L, 1);
@@ -751,9 +757,11 @@ static const char *configure_home(hj_runtime *runtime, const char *explicit_home
     if (strcmp(command, "help") == 0 || strcmp(command, "version") == 0) {
         return NULL;
     }
-    runtime->allow_create = strcmp(command, "init") == 0;
-    if (status == DIR_MISSING && (!runtime->allow_create || !create_directory(runtime->home))) {
-        return runtime->allow_create ? "invalid_home" : "database_unavailable";
+    const bool initializing = strcmp(command, "init") == 0;
+    runtime->db_mode = initializing ? HJ_DB_INIT :
+                       strcmp(command, "upgrade") == 0 ? HJ_DB_UPGRADE : HJ_DB_OPEN;
+    if (status == DIR_MISSING && (!initializing || !create_directory(runtime->home))) {
+        return initializing ? "invalid_home" : "database_unavailable";
     }
     return hj_store_open(runtime);
 }
@@ -781,6 +789,9 @@ static int execute(int argc, char **argv)
         command = "help";
     } else if (strcmp(command, "--version") == 0) {
         command = "version";
+    }
+    if (strcmp(command, "upgrade") == 0 && command_index == 0) {
+        return report_error("operator_required");
     }
     hj_runtime runtime = {
         .exe_dir = directory_of_executable(), .thread_id = environment("CODEX_THREAD_ID"),

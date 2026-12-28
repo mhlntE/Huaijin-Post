@@ -1,4 +1,5 @@
 local C = {}
+local scoped_caller
 
 function C.need(condition, code)
     if not condition then error(code, 0) end
@@ -51,9 +52,20 @@ function C.ref(value)
 end
 
 function C.caller()
-    C.need(hj.thread_id ~= nil, "caller_missing")
-    C.need(C.is_uuid(hj.thread_id), "caller_invalid")
-    return hj.thread_id
+    local caller = scoped_caller or hj.thread_id
+    C.need(caller ~= nil, "caller_missing")
+    C.need(C.is_uuid(caller), "caller_invalid")
+    return caller
+end
+
+function C.with_caller(thread_id, fn)
+    C.uuid(thread_id)
+    local previous = scoped_caller
+    scoped_caller = thread_id
+    local ok, result = pcall(fn)
+    scoped_caller = previous
+    if not ok then error(result, 0) end
+    return result
 end
 
 function C.integer(value, min, max, error_code)

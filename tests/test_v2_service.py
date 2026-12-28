@@ -1,15 +1,20 @@
 """Production CLI cases for SVC-01–04, GUI-05, CDX-01/04 and SAFE-01/02."""
 
 from contextlib import closing
+import json
+from queue import Queue
 import shutil
 import sqlite3
 import subprocess
+from threading import Thread
 import time
 
 from v2_fixture import V2Case, final_turn, thread_id, thread_row
 
 
 class ServiceTest(V2Case):
+    fixture_epoch = "v3"
+
     def outbox(self, ref):
         with closing(sqlite3.connect(self.home / "post.sqlite3")) as database:
             return database.execute("SELECT state, queue_id FROM outbox WHERE ref = ?", (ref,)).fetchone()
@@ -59,7 +64,7 @@ class ServiceTest(V2Case):
 
     def test_SVC_01_script_entry_and_invalid_inputs(self):
         self.assertTrue(self.run_post("--help")["commands"])
-        self.assertEqual(self.run_post("--version"), {"ok": True, "schema": 2, "version": "0.2.0"})
+        self.assertEqual(self.run_post("--version"), {"ok": True, "schema": 3, "version": "0.3.0"})
         self.assertFalse(self.home.exists())
         self.init()
         self.assertEqual(self.run_post("policy-test", "mail", 0, 0)["decision"], "notify")
@@ -301,7 +306,10 @@ class ServiceTest(V2Case):
         self.assertIn(f"{command} ack '<ref>' '<receipt_code>'", guide)
         self.assertIn(f"{command} send '<role>' '<idempotency_key>' $body", guide)
         self.assertIn(f"{command} status '<mail_ref>'", guide)
-        self.assertIn(r"\AHJPOST/1 (BIND|MAIL) ([0-9a-f]{32})\z", guide)
+        self.assertIn(f"{command} pickup '<mail_ref>'", guide)
+        self.assertIn(f"{command} collect '<mail_ref>' '<nonce>'", guide)
+        self.assertIn(f"{command} pickup-ack '<mail_ref>' '<nonce>' '<receipt_code>'", guide)
+        self.assertIn(r"\AHJPOST/1 (BIND|MAIL|PICKUP|COLLECT) ([0-9a-f]{32})\z", guide)
         self.assertIn("本节只约束邮局通知和邮局工具", guide)
         self.assertIn("照常执行工作区原有规则和用户普通任务", guide)
         self.assertIn("其他内容不触发自动取信", guide)
@@ -315,3 +323,116 @@ class ServiceTest(V2Case):
         self.home = self.base / "数据 ``` 合成"
         self.init()
         self.assertEqual(self.run_post("agent-guide", ok=False)["error"], "unsafe_guide_path")
+
+    def test_V3_04_cli_callback_scopes_identity_and_rejects_unlisted_operations(self):
+        operator, session = thread_id(9), thread_id(1)
+        self.init(thread=operator)
+        self.set_threads([thread_row(1, self.workspace), thread_row(9, self.workspace)])
+        self.run_post("discover")
+        for number, role in ((1, "session"), (9, "operator")):
+            bound = self.appoint(role, number)
+            self.run_post("tick")
+            final = self.run_post("confirm", bound, thread=thread_id(number))["final"]
+            self.set_turns(thread_id(number), [final_turn(number, final, f"HJPOST/1 BIND {bound}")])
+            self.run_post("tick")
+
+        # Exercise the normal CLI command and real registry. The session adapter is
+        # replaced only inside this installation copy to inject callback requests.
+        install = self.base / "callback fixture"
+        shutil.copytree(self.exe.parent / "lua", install / "lua")
+        shutil.copy2(self.exe, install / self.exe.name)
+        (install / "lua" / "cli.lua").write_text(r'''
+local C = require("common")
+return {run = function(cfg, title, model, session, callback)
+    local function denial(thread, operation, args)
+        local ok, err = pcall(callback, thread, operation, args)
+        assert(not ok, "synthetic_callback_unexpected_success")
+        assert(C.caller() == hj.thread_id, "synthetic_callback_scope_leak")
+        return err
+    end
+    local identity = callback(session, "whoami", hj.array())
+    assert(C.caller() == hj.thread_id, "synthetic_callback_scope_leak")
+    return {
+        role = identity.role,
+        admin_denial = denial(session, "appoint", hj.array({"role", "identity", session})),
+        object_denial = denial(session, "whoami", {}),
+        drift_denial = denial(hj.thread_id, "whoami", hj.array()),
+        lookup_denial = denial(session, "status", hj.array({string.rep("e", 32)})),
+    }
+end}
+''', encoding="utf-8")
+        target = install / self.exe.name
+        self.assertEqual(self.run_post("cli", "Project test", "synthetic", session, executable=target,
+                                       ok=False)["error"], "operator_required")
+        result = self.run_post("--operator", "cli", "Project test", "synthetic", session,
+                               thread=operator, executable=target)
+        self.assertEqual(result, {"ok": True, "role": "session", "admin_denial": "cli_tool_invalid_arguments",
+                                  "object_denial": "cli_tool_invalid_arguments", "drift_denial": "cli_tool_thread",
+                                  "lookup_denial": "mail_unavailable"})
+
+    def test_V3_01_native_cli_binding_uses_same_proof_as_gui(self):
+        self.prepare_roster()
+        target = thread_id(1)
+        self.state["standalone"] = target
+        self.write_state()
+        bound = self.appoint("session", 1)
+        self.run_post("tick")
+        self.assertEqual(self.outbox(bound)[0], "accepted")
+        notice = f"HJPOST/1 BIND {bound}"
+        process = subprocess.Popen(self.command("--operator", "cli", "Project new CLI", "synthetic-model", notice),
+                                   cwd=self.base, env=self.child_env(), stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
+        events = Queue()
+
+        def read_events():
+            for line in process.stdout:
+                events.put(line)
+            events.put(None)
+
+        reader = Thread(target=read_events, daemon=True)
+        reader.start()
+        observed = []
+        try:
+            completed = False
+            while not completed:
+                line = events.get(timeout=20)
+                self.assertIsNotNone(line, observed)
+                event = json.loads(line)
+                observed.append(event)
+                completed = event.get("event") == "turn_completed"
+            self.assertEqual(observed[-1]["status"], "completed")
+            process.stdin.write("/exit\n")
+            process.stdin.flush()
+            self.assertEqual(process.wait(timeout=15), 0)
+            reader.join(timeout=5)
+            self.assertFalse(reader.is_alive())
+            while not events.empty():
+                remaining = events.get_nowait()
+                if remaining is not None:
+                    observed.append(json.loads(remaining))
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
+            reader.join(timeout=5)
+            process.stdin.close()
+            process.stdout.close()
+            process.stderr.close()
+
+        ready = observed[0]
+        self.assertEqual(set(ready), {"event", "thread_id"})
+        self.assertEqual(ready["event"], "ready")
+        self.assertEqual(ready["thread_id"], target)
+        closed = observed[-1]
+        self.assertEqual(set(closed), {"ok", "state", "thread_id"})
+        self.assertIs(closed["ok"], True)
+        self.assertEqual(closed["state"], "closed")
+        self.assertEqual(closed["thread_id"], target)
+        self.assertFalse(any("final" in event or event.get("event") == "final" for event in observed))
+        self.assertEqual([call["thread"] for call in self.queue_calls()], [target])
+        self.assertEqual(self.outbox(bound)[0], "accepted")
+        self.run_post("tick")
+        self.assertEqual(self.outbox(bound)[0], "confirmed")
+        self.assertEqual(self.run_post("whoami", thread=target)["role"], "session")
+        roster = self.run_post("roster")["threads"]
+        self.assertEqual(next(row["kind"] for row in roster if row["thread_id"] == target), "cli")

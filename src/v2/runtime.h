@@ -6,9 +6,12 @@
 #include <stddef.h>
 #include <stdio.h>
 
-#define HJPOST_SCHEMA_VERSION 2
+#define HJPOST_SCHEMA_VERSION 3
+#define HJPOST_PREVIOUS_SCHEMA_VERSION 2
 
 struct sqlite3;
+
+typedef enum { HJ_DB_OPEN, HJ_DB_INIT, HJ_DB_UPGRADE } hj_store_mode;
 
 typedef struct {
     char *home;
@@ -16,7 +19,7 @@ typedef struct {
     char *thread_id;
     const char *home_source;
     struct sqlite3 *db;
-    bool allow_create;
+    hj_store_mode db_mode;
 #ifdef _WIN32
     void *lock_handle;
 #else
@@ -34,6 +37,7 @@ wchar_t *hj_widen(const char *source);
 #endif
 
 const char *hj_store_open(hj_runtime *runtime);
+const char *hj_store_check_complete(const hj_runtime *runtime);
 void hj_store_close(hj_runtime *runtime);
 void hj_register_store(lua_State *L, hj_runtime *runtime);
 void hj_register_json(lua_State *L);

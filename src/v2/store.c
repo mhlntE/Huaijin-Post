@@ -3,6 +3,7 @@
 #include <lauxlib.h>
 #include <sqlite3.h>
 #include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -75,7 +76,7 @@ static int read_integer(sqlite3 *database, const char *query, int *value)
     return result;
 }
 
-static const char *verify_schema(sqlite3 *database, bool allow_create)
+static const char *verify_schema(sqlite3 *database, hj_store_mode mode)
 {
     int version = -1;
     int result = read_integer(database, "PRAGMA user_version", &version);
@@ -85,7 +86,10 @@ static const char *verify_schema(sqlite3 *database, bool allow_create)
     if (version == HJPOST_SCHEMA_VERSION) {
         return NULL;
     }
-    if (version != 0 || !allow_create) {
+    if (version == HJPOST_PREVIOUS_SCHEMA_VERSION) {
+        return mode == HJ_DB_UPGRADE ? NULL : "upgrade_required";
+    }
+    if (version != 0 || mode != HJ_DB_INIT) {
         return "schema_incompatible";
     }
     int occupied = 1;
@@ -96,19 +100,111 @@ static const char *verify_schema(sqlite3 *database, bool allow_create)
     return occupied != 0 ? "schema_incompatible" : NULL;
 }
 
+static int database_sidecars_present(const char *path, bool *present)
+{
+    static const char *const suffixes[] = {"-wal", "-shm", "-journal"};
+    sqlite3_vfs *vfs = sqlite3_vfs_find(NULL);
+    if (vfs == NULL) {
+        return SQLITE_CANTOPEN;
+    }
+    *present = false;
+    for (size_t index = 0; index < sizeof(suffixes) / sizeof(suffixes[0]); index++) {
+        char *sidecar = sqlite3_mprintf("%s%s", path, suffixes[index]);
+        if (sidecar == NULL) {
+            return SQLITE_NOMEM;
+        }
+        int exists = 0;
+        const int result = vfs->xAccess(vfs, sidecar, SQLITE_ACCESS_EXISTS, &exists);
+        sqlite3_free(sidecar);
+        if (result != SQLITE_OK) {
+            return result;
+        }
+        if (exists) {
+            *present = true;
+            break;
+        }
+    }
+    return SQLITE_OK;
+}
+
+static char *immutable_uri(const char *path)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    static const char scheme[] = "file://";
+    static const char query[] = "?immutable=1";
+    const size_t length = strlen(path);
+    if (length > (SIZE_MAX - sizeof(scheme) - sizeof(query) - 1) / 3) {
+        return NULL;
+    }
+    char *uri = malloc(sizeof(scheme) + length * 3 + sizeof(query) + 1);
+    if (uri == NULL) {
+        return NULL;
+    }
+    memcpy(uri, scheme, sizeof(scheme) - 1);
+    char *output = uri + sizeof(scheme) - 1;
+#ifdef _WIN32
+    if (path[0] != '/' && path[0] != '\\') {
+        *output++ = '/';
+    }
+#endif
+    for (size_t index = 0; index < length; index++) {
+        unsigned char byte = (unsigned char)path[index];
+#ifdef _WIN32
+        if (byte == '\\') {
+            byte = '/';
+        }
+#endif
+        if ((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
+            (byte >= '0' && byte <= '9') || byte == '/' || byte == ':' ||
+            byte == '-' || byte == '_' || byte == '.' || byte == '~') {
+            *output++ = (char)byte;
+        } else {
+            *output++ = '%';
+            *output++ = hex[byte >> 4];
+            *output++ = hex[byte & 15];
+        }
+    }
+    memcpy(output, query, sizeof(query));
+    return uri;
+}
+
+static int open_schema_preview(const char *path, sqlite3 **database)
+{
+    int flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW;
+    bool sidecars = false;
+    int result = database_sidecars_present(path, &sidecars);
+    if (result != SQLITE_OK) {
+        return result;
+    }
+    if (sidecars) {
+        return sqlite3_open_v2(path, database, flags, NULL);
+    }
+
+    /* A standard read-only opener can create WAL sidecars on a closed database. */
+    char *uri = immutable_uri(path);
+    if (uri == NULL) {
+        return SQLITE_NOMEM;
+    }
+    flags |= SQLITE_OPEN_URI;
+    result = sqlite3_open_v2(uri, database, flags, NULL);
+    free(uri);
+    return result;
+}
+
 const char *hj_store_open(hj_runtime *runtime)
 {
     char *path = hj_join_path(runtime->home, "post.sqlite3");
     if (path == NULL) {
         return "no_memory";
     }
+    const bool initializing = runtime->db_mode == HJ_DB_INIT;
     sqlite3 *preview = NULL;
-    int result = sqlite3_open_v2(path, &preview, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, NULL);
+    int result = open_schema_preview(path, &preview);
     const char *schema_error = NULL;
     if (result == SQLITE_OK) {
         sqlite3_busy_timeout(preview, 5000);
-        schema_error = verify_schema(preview, runtime->allow_create);
-    } else if (result != SQLITE_CANTOPEN || !runtime->allow_create) {
+        schema_error = verify_schema(preview, runtime->db_mode);
+    } else if (result != SQLITE_CANTOPEN || !initializing) {
         schema_error = result == SQLITE_CANTOPEN ? "database_unavailable" : sql_error(result);
     }
     sqlite3_close(preview);
@@ -118,7 +214,7 @@ const char *hj_store_open(hj_runtime *runtime)
     }
 
     int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW;
-    if (runtime->allow_create) {
+    if (initializing) {
         flags |= SQLITE_OPEN_CREATE;
     }
     result = sqlite3_open_v2(path, &runtime->db, flags, NULL);
@@ -131,7 +227,7 @@ const char *hj_store_open(hj_runtime *runtime)
     if (result != SQLITE_OK) {
         return sql_error(result);
     }
-    schema_error = verify_schema(runtime->db, runtime->allow_create);
+    schema_error = verify_schema(runtime->db, runtime->db_mode);
     if (schema_error != NULL) {
         return schema_error;
     }
@@ -144,18 +240,37 @@ const char *hj_store_open(hj_runtime *runtime)
                               "PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL",
                               NULL, NULL, NULL);
     }
-    bool wal = false;
-    if (result == SQLITE_OK) {
-        result = sqlite3_exec(runtime->db, "PRAGMA journal_mode=WAL", wal_enabled, &wal, NULL);
-    }
     if (result != SQLITE_OK) {
         return sql_error(result);
     }
-    if (!wal) {
-        return "database_wal_unavailable";
+    if (runtime->db_mode != HJ_DB_UPGRADE) {
+        bool wal = false;
+        result = sqlite3_exec(runtime->db, "PRAGMA journal_mode=WAL", wal_enabled, &wal, NULL);
+        if (result != SQLITE_OK) {
+            return sql_error(result);
+        }
+        if (!wal) {
+            return "database_wal_unavailable";
+        }
     }
     result = sqlite3_set_authorizer(runtime->db, authorize_sql, NULL);
     return result == SQLITE_OK ? NULL : sql_error(result);
+}
+
+const char *hj_store_check_complete(const hj_runtime *runtime)
+{
+    if (runtime->db == NULL || runtime->db_mode == HJ_DB_OPEN) {
+        return NULL;
+    }
+    int version = -1;
+    const int result = read_integer(runtime->db, "PRAGMA user_version", &version);
+    if (result != SQLITE_OK) {
+        return sql_error(result);
+    }
+    if (version != HJPOST_SCHEMA_VERSION) {
+        return runtime->db_mode == HJ_DB_UPGRADE ? "upgrade_incomplete" : "init_incomplete";
+    }
+    return NULL;
 }
 
 void hj_store_close(hj_runtime *runtime)

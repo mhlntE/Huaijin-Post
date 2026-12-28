@@ -19,6 +19,7 @@ local proof_types = {
     binding = { verb = "BOUND", issued = "binding_proof_requested" },
     send = { verb = "SEND", issued = "mail_authorizing" },
     ack = { verb = "ACK", issued = "mail_ack_pending" },
+    pickup = { verb = "CLAIM", issued = "mail_pickup_pending" },
 }
 
 function S.install()
@@ -153,9 +154,15 @@ local function validate_proof(p, module)
     C.ref(p.final:sub(#prefix + 1))
     if p.kind == "binding" then
         C.need(p.notice == "HJPOST/1 BIND " .. p.ref, "invalid_proof_request")
+    elseif p.kind == "pickup" then
+        C.need(p.notice == "HJPOST/1 PICKUP " .. p.ref, "invalid_proof_request")
     elseif p.kind == "ack" then
-        C.need(type(p.notice) == "string" and p.notice:sub(1, 14) == "HJPOST/1 MAIL ", "invalid_proof_request")
-        C.ref(p.notice:sub(15))
+        if p.notice ~= "HJPOST/1 COLLECT " .. p.ref then
+            local mail_notice = "HJPOST/1 MAIL "
+            C.need(type(p.notice) == "string" and p.notice:sub(1, #mail_notice) == mail_notice,
+                "invalid_proof_request")
+            C.ref(p.notice:sub(#mail_notice + 1))
+        end
     else
         C.need(p.notice == nil, "invalid_proof_request")
     end
