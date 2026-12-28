@@ -1,0 +1,434 @@
+"""Build a reproducible, allowlisted public release for Huaijin Post."""
+import argparse
+from hashlib import sha256
+from io import BytesIO
+from itertools import chain
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unicodedata
+from zipfile import ZIP_STORED, ZipFile, ZipInfo
+
+
+MANIFEST = "tools/public-files.txt"
+SOURCE_REQUIRED = {"README.md", MANIFEST, "tools/release.py"}
+RUNTIME_FILES = {"README.md", "tools/codex_probe.py", "tools/codex_roster.py"}
+ROOT_FILES = SOURCE_REQUIRED | RUNTIME_FILES | {
+    ".gitattributes", ".gitignore", "BDD.md", "CMakeLists.txt", "LICENSE",
+}
+CODE_FILE = re.compile(r"(?:include/[A-Za-z0-9_-]+\.h|src/[A-Za-z0-9_-]+\.[ch]|tests/test_[A-Za-z0-9_-]+\.(?:c|py))")
+COMPONENT = re.compile(r"[A-Za-z0-9_.-]+")
+RESERVED = re.compile(r"(?i:CON|PRN|AUX|NUL|(?:COM|LPT)[0-9])(?:\.|$)")
+MAX_SOURCE = 8 * 1024 * 1024
+MAX_PAYLOAD = 64 * 1024 * 1024
+MAX_ZIP = MAX_PAYLOAD + 1024 * 1024
+ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
+EXECUTABLE = "huaijin-post.exe" if os.name == "nt" else "huaijin-post"
+BINARY_MAGIC = (b"MZ", b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf")
+BINARY_DRIVE_PATH = re.compile(r"(?i)[a-z]:(?:\\+|/(?!/))(?=[\w.$~-])")
+EXAMPLE = re.compile(
+    r"(?i)^(?:(?:example|fixture|sample|placeholder|synthetic|dummy|mock|test|redacted|your)"
+    r"(?:[-_. ]|$)|0+$|<[^<>]+>$|\$\{[^{}]+\}$)"
+)
+EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+EXAMPLE_DOMAIN = re.compile(r"(?i)(?:example\.(?:com|org|net)|(?:[A-Za-z0-9-]+\.)+(?:test|invalid|example|localhost))$")
+AUTH_HEADER = re.compile(
+    r"""(?i)\b(?:proxy-)?authorization["']?[ \t]*[:=][ \t]*["']?(?:bearer|basic)[ \t]+"""
+    r"([A-Za-z0-9._~+/-]{6,}=*)"
+)
+URL_USERINFO = re.compile(
+    r"""(?i)\b(?:https?|s?ftp|ssh|smtps?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|amqps?)://"""
+    r"""([^\s:/@"'<>]+(?::[^\s/@"'<>]+)?)@"""
+)
+QUERY_SECRET = re.compile(
+    r"""(?i)[?&](?:api[_-]?key|auth[_-]?token|access[_-]?token|password|token|secret)=([^&#\s"'<>]{6,})"""
+)
+RULES = (
+    ("credential", re.compile(
+        r"(?i)(?<![\w-])(?:sk-[A-Za-z0-9_-]{18,}|gh[pousr]_[A-Za-z0-9]{20,}|"
+        r"github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|"
+        r"xox[baprs]-[A-Za-z0-9-]{16,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})"
+        r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    )),
+    ("local-path", re.compile(
+        r"(?i)(?<![\w])(?:[a-z]:[\\/]+(?=[\w.$~-])|"
+        r"\\{2,4}(?:[?.][\\/]|[\w][\w.-]*[\\/]+)|"
+        r"file:" r"//(?=[^\s\"'<>])|"
+        r"/(?:home|users|root|tmp|private|mnt|media|volumes|workspaces?|opt|var/(?:tmp|folders))/(?=[\w.]))"
+    )),
+    ("account-id", re.compile(
+        r"(?i)\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b"
+    )),
+    ("embedded-archive", re.compile(r"(?<![0-9A-Za-z])(?:UEsDB|UEsFB|H4sI|N3q8ry)[A-Za-z0-9+/=]{8,}")),
+)
+
+
+def assigned_value(keys):
+    return re.compile(
+        rf"""(?im)\b(?:{keys})\b["']?[ \t]*[:=][ \t]*"""
+        r"""(?:"([^"\r\n]{6,})"|'([^'\r\n]{6,})'|([A-Za-z0-9_.-]{6,})(?=[ \t]*(?:[,;#]|$)))"""
+    )
+
+
+VALUE_RULES = (
+    ("credential", assigned_value(
+        r"api[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|"
+        r"secret[_-]?key|password|passwd|passphrase|credential|token|secret"
+    )),
+    ("account-id", assigned_value(
+        r"account(?:[_-]?(?:id|domain))?|user[_-]?id|conversation[_-]?id|chat[_-]?id|"
+        r"session[_-]?id|thread[_-]?id|installation[_-]?id"
+    )),
+    ("transcript", assigned_value(
+        r"transcript|raw[_-]?dialogue|conversation[_-]?text|private[_-]?message|message[_-]?content|chat[_-]?content"
+    )),
+)
+
+
+class ReleaseError(Exception):
+    def __init__(self, category, location):
+        super().__init__(f"{category} at {location}")
+
+
+class Arguments(argparse.ArgumentParser):
+    def error(self, message):
+        raise ReleaseError("invalid-arguments", "command line")
+
+
+def split_path(value):
+    parts = value.split("/")
+    if any(
+        not COMPONENT.fullmatch(part) or part.endswith(".") or RESERVED.match(part)
+        for part in parts
+    ):
+        raise ValueError
+    return parts
+
+
+def path_info(path, location, *, directory=False):
+    info = path.lstat()
+    kind = stat.S_ISDIR if directory else stat.S_ISREG
+    reparse = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    if not kind(info.st_mode) or reparse or (not directory and info.st_nlink != 1):
+        raise ReleaseError("unsafe-input", location)
+    return info
+
+
+def directory_path(root, parts, location, *, create=False):
+    path_info(root, location, directory=True)
+    current = root
+    for part in parts:
+        current = current / part
+        if create:
+            current.mkdir(exist_ok=True)
+        path_info(current, location, directory=True)
+    return current
+
+
+def file_identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def read_file(root, parts, location, limit):
+    try:
+        parent = directory_path(root, parts[:-1], location)
+        before_dir = parent.lstat()
+        path = parent / parts[-1]
+        before = path_info(path, location)
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if file_identity(before) != file_identity(opened) or opened.st_size > limit:
+                raise ReleaseError("unsafe-input", location)
+            content = stream.read(limit + 1)
+            if len(content) != opened.st_size or file_identity(opened) != file_identity(os.fstat(stream.fileno())):
+                raise ReleaseError("unsafe-input", location)
+        directory_path(root, parts[:-1], location)
+        if not os.path.samestat(before_dir, parent.lstat()) or file_identity(before) != file_identity(path_info(path, location)):
+            raise ReleaseError("unsafe-input", location)
+        return content
+    except OSError:
+        raise ReleaseError("unreadable-input", location) from None
+
+
+def scan_matches(text):
+    for category, rule in RULES:
+        for match in rule.finditer(text):
+            if category == "account-id" and not match[0].replace("-", "").strip("0"):
+                continue
+            yield category, match.start()
+    for match in EMAIL.finditer(text):
+        if not EXAMPLE_DOMAIN.fullmatch(match[1]):
+            yield "account-id", match.start()
+    for rule in (AUTH_HEADER, QUERY_SECRET):
+        for match in rule.finditer(text):
+            if not EXAMPLE.match(match[1]):
+                yield "credential", match.start()
+    for match in URL_USERINFO.finditer(text):
+        userinfo = match[1]
+        if ":" in userinfo or (len(userinfo) >= 6 and not EXAMPLE.match(userinfo)):
+            yield "credential", match.start()
+    for category, rule in VALUE_RULES:
+        for match in rule.finditer(text):
+            value = next(group for group in match.groups() if group is not None)
+            if not EXAMPLE.match(value):
+                yield category, match.start()
+
+
+def scan_text(name, content):
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError as error:
+        line = content.count(b"\n", 0, error.start) + 1
+        raise ReleaseError("non-text", f"{name}:{line}") from None
+    for offset, char in enumerate(text):
+        if char not in "\t\r\n" and unicodedata.category(char) in {"Cc", "Cf", "Cs"}:
+            line = text.count("\n", 0, offset) + 1
+            raise ReleaseError("non-text", f"{name}:{line}")
+    finding = min(scan_matches(text), key=lambda item: item[1], default=None)
+    if finding:
+        category, offset = finding
+        raise ReleaseError(category, f"{name}:{text.count(chr(10), 0, offset) + 1}")
+    return text
+
+
+def scan_binary(name, content):
+    if not content.startswith(BINARY_MAGIC):
+        raise ReleaseError("invalid-runtime", name)
+
+    def check(text, encoding, errors, start):
+        # A decoded wide literal can start after unrelated bytes interpreted
+        # as a word character. A single drive separator still anchors a path.
+        drive_paths = (("local-path", match.start()) for match in BINARY_DRIVE_PATH.finditer(text))
+        finding = min(chain(scan_matches(text), drive_paths), key=lambda item: item[1], default=None)
+        if finding:
+            category, offset = finding
+            byte = start + len(text[:offset].encode(encoding, errors=errors))
+            raise ReleaseError(category, f"{name}:byte {byte}")
+
+    for span in re.finditer(rb"[\x20-\x7e\x80-\xff]{6,}", content):
+        check(span[0].decode("utf-8", errors="surrogateescape"), "utf-8", "surrogateescape", span.start())
+    for width in (2, 4):
+        for endian in ("le", "be"):
+            encoding = f"utf-{width * 8}-{endian}"
+            for start in range(width):
+                end = len(content) - (len(content) - start) % width
+                check(content[start:end].decode(encoding, errors="replace"), encoding, "replace", start)
+
+
+def collect_sources(root):
+    manifest = read_file(root, MANIFEST.split("/"), "manifest", MAX_SOURCE)
+    try:
+        listing = manifest.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ReleaseError("invalid-manifest", "manifest") from None
+    names = {}
+    for line, name in enumerate(listing.split("\n"), 1):
+        name = name.removesuffix("\r")
+        if not name:
+            continue
+        location = f"manifest:{line}"
+        try:
+            split_path(name)
+        except ValueError:
+            raise ReleaseError("invalid-manifest", location) from None
+        if (name not in ROOT_FILES and not CODE_FILE.fullmatch(name)) or name.lower() in names:
+            raise ReleaseError("invalid-manifest", location)
+        names[name.lower()] = (name, location)
+    if not SOURCE_REQUIRED <= {name for name, _ in names.values()}:
+        raise ReleaseError("incomplete-manifest", "manifest")
+    scan_text(MANIFEST, manifest)
+
+    files = {}
+    total = 0
+    for name, location in sorted(names.values()):
+        value = read_file(root, name.split("/"), location, MAX_SOURCE)
+        if name == MANIFEST and value != manifest:
+            raise ReleaseError("changed-input", location)
+        # Match the public repository's LF text attributes across checkouts.
+        value = value.replace(b"\r\n", b"\n")
+        scan_text(name, value)
+        total += len(value)
+        if total > MAX_PAYLOAD:
+            raise ReleaseError("bundle-too-large", "manifest")
+        files[name] = value
+    return files
+
+
+def build_runtime(root, files):
+    if not RUNTIME_FILES <= files.keys():
+        raise ReleaseError("incomplete-manifest", "runtime files")
+    compiler = shutil.which("gcc")
+    sources = [name for name in files if name.startswith("src/") and name.endswith(".c")]
+    if compiler is None or not sources:
+        raise ReleaseError("runtime-build-unavailable", "GCC C23")
+    scratch = directory_path(root, [".local", "pkg"], "runtime build", create=True)
+    with tempfile.TemporaryDirectory(prefix="build-", dir=scratch) as staging:
+        staging = Path(staging)
+        for name in files:
+            if name.startswith(("src/", "include/")):
+                target = staging / name
+                target.parent.mkdir(exist_ok=True)
+                target.write_bytes(files[name])
+        env = os.environ.copy()
+        env.update(TEMP=".", TMP=".", TMPDIR=".", SOURCE_DATE_EPOCH="315532800")
+        for key in ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "GCC_EXEC_PREFIX",
+                    "COMPILER_PATH", "LIBRARY_PATH", "DEPENDENCIES_OUTPUT", "SUNPRO_DEPENDENCIES"):
+            env.pop(key, None)
+        def run_compiler(arguments):
+            result = subprocess.run(
+                [compiler, *arguments], cwd=staging, env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=120,
+            )
+            if result.returncode:
+                raise ReleaseError("runtime-build-failed", "GCC C23")
+
+        allowed_dependencies = {name.encode("ascii") for name in files if name.startswith(("src/", "include/"))}
+        objects = []
+        for index, source in enumerate(sources):
+            object_file = f"part-{index}.o"
+            dependency_file = f"part-{index}.d"
+            # Explicit relative object paths keep MinGW's assembler out of the Windows temp API.
+            run_compiler(["-std=c23", "-O2", "-pipe", "-Werror=date-time",
+                          f"-ffile-prefix-map={staging}=.", "-Iinclude", "-MMD", "-MF", dependency_file,
+                          "-c", source, "-o", object_file])
+            dependencies = read_file(staging, [dependency_file], source, MAX_SOURCE)
+            # Relative source paths in the generated Make rule contain no spaces.
+            rule = dependencies.replace(b"\r\n", b"\n").replace(b"\\\n", b" ")
+            target, separator, listed = rule.partition(b":")
+            declared = set(listed.split())
+            if (
+                not separator or target != object_file.encode("ascii")
+                or source.encode("ascii") not in declared or not declared <= allowed_dependencies
+            ):
+                raise ReleaseError("runtime-dependency", source)
+            objects.append(object_file)
+        link_flags = []
+        if os.name == "nt":
+            # GNU ld handles PE startup sections itself. The collect2 wrapper's
+            # narrow Windows temp paths cannot address this Unicode checkout.
+            (staging / "native-link.specs").write_text("*linker:\nld\n\n", encoding="ascii")
+            link_flags = ["-specs=native-link.specs", "-fno-use-linker-plugin", "-Wl,--no-insert-timestamp"]
+        run_compiler(["-s", *link_flags, *objects, "-o", EXECUTABLE])
+        binary = read_file(staging, [EXECUTABLE], EXECUTABLE, MAX_SOURCE)
+        scan_binary(EXECUTABLE, binary)
+    return {name: files[name] for name in RUNTIME_FILES} | {EXECUTABLE: binary}
+
+
+def zip_payload(files):
+    buffer = BytesIO()
+    with ZipFile(buffer, "w", compression=ZIP_STORED, allowZip64=False) as archive:
+        for name, content in sorted(files.items()):
+            member = ZipInfo(name, ZIP_EPOCH)
+            member.create_system = 3
+            permission = 0o755 if name == EXECUTABLE else 0o644
+            member.external_attr = (stat.S_IFREG | permission) << 16
+            archive.writestr(member, content)
+    return buffer.getvalue()
+
+
+def verify_zip(archive_bytes, files, expected_digest):
+    if sha256(archive_bytes).hexdigest() != expected_digest:
+        raise ReleaseError("archive-changed", "ZIP")
+    with ZipFile(BytesIO(archive_bytes), "r") as archive:
+        if archive.namelist() != sorted(files):
+            raise ReleaseError("unexpected-members", "ZIP")
+        for member in archive.infolist():
+            name = member.filename
+            if member.file_size != len(files[name]) or member.compress_type != ZIP_STORED:
+                raise ReleaseError("invalid-member", name)
+            content = archive.read(member)
+            if content != files[name]:
+                raise ReleaseError("changed-member", name)
+            if name == EXECUTABLE:
+                scan_binary(name, content)
+            else:
+                scan_text(name, content)
+
+
+def build_release(root, output_parts, runtime):
+    output = directory_path(root, output_parts, "output directory", create=True)
+    output_identity = output.lstat()
+    package = "huaijin-post-runtime.zip" if runtime else "huaijin-post-source.zip"
+    checksum = package + ".sha256"
+    lock = output / ("." + package + ".lock")
+    try:
+        lock.mkdir()
+    except FileExistsError:
+        raise ReleaseError("output-locked", package) from None
+
+    def checked_output():
+        path = directory_path(root, output_parts, "output directory")
+        if not os.path.samestat(path.lstat(), output_identity):
+            raise ReleaseError("output-changed", "output directory")
+        return path
+
+    def remove_publication():
+        directory = checked_output()
+        for name in (package, checksum):
+            (directory / name).unlink(missing_ok=True)
+
+    try:
+        remove_publication()
+        files = collect_sources(root)
+        if runtime:
+            files = build_runtime(root, files)
+        content = zip_payload(files)
+        digest = sha256(content).hexdigest()
+        digest_bytes = f"{digest}  {package}\n".encode("ascii")
+        with tempfile.TemporaryDirectory(prefix=".release-", dir=checked_output()) as directory:
+            stage = Path(directory)
+            (stage / package).write_bytes(content)
+            (stage / checksum).write_bytes(digest_bytes)
+            verify_zip(read_file(stage, [package], package, MAX_ZIP), files, digest)
+            (stage / package).replace(checked_output() / package)
+            verify_zip(read_file(root, [*output_parts, package], package, MAX_ZIP), files, digest)
+            if sha256(read_file(root, [*output_parts, package], package, MAX_ZIP)).hexdigest() != digest:
+                raise ReleaseError("archive-changed", package)
+            (stage / checksum).replace(checked_output() / checksum)
+            if (
+                read_file(root, [*output_parts, checksum], checksum, 256) != digest_bytes
+                or sha256(read_file(root, [*output_parts, package], package, MAX_ZIP)).hexdigest() != digest
+            ):
+                raise ReleaseError("publication-changed", package)
+    except BaseException:
+        remove_publication()
+        raise
+    finally:
+        checked_output()
+        lock.rmdir()
+    return package, digest
+
+
+def main(argv=None):
+    parser = Arguments(description=__doc__)
+    parser.add_argument("--runtime", action="store_true", help="build the native C23 executable and bundle the experiment tools")
+    parser.add_argument("--output-dir", default="dist", help="project-relative output directory (default: dist)")
+    try:
+        args = parser.parse_args(argv)
+        try:
+            output_parts = split_path(args.output_dir)
+        except ValueError:
+            raise ReleaseError("unsafe-output", "output directory") from None
+        root = Path(__file__).resolve().parents[1]
+        package, digest = build_release(root, output_parts, args.runtime)
+    except ReleaseError as error:
+        print(f"release blocked: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("release blocked: interrupted at release pipeline", file=sys.stderr)
+        return 1
+    except Exception:
+        print("release blocked: processing-error at release pipeline", file=sys.stderr)
+        return 1
+    print(f"{'/'.join(output_parts)}/{package}  SHA-256 {digest}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
