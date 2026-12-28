@@ -16,13 +16,16 @@ import zipfile
 PROJECT = Path(__file__).resolve().parents[1]
 CHECKOUT_FILES = ["README.md", "tools/public-files.txt", "tools/release.py"]
 RUNTIME_TOOLS = ["tools/codex_probe.py", "tools/codex_roster.py"]
+V2_LUA = [f"lua/{name}.lua" for name in ("codex", "common", "mail", "main", "policy", "registry", "service")]
+DEPENDENCY_RULES = "cmake/HuaijinDependencies.cmake"
+DEPENDENCY_ARCHIVES = ("cJSON-1.7.19.tar.gz", "lua-5.5.1.tar.gz", "sqlite-amalgamation-3550000.zip")
 SOURCE = "huaijin-post-source.zip"
 RUNTIME = "huaijin-post-runtime.zip"
 
 
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
-        fixture_home = PROJECT / ".local" / "pkg"
+        fixture_home = PROJECT / ".local" / "v2" / "package"
         fixture_home.mkdir(parents=True, exist_ok=True)
         self.tmp = tempfile.TemporaryDirectory(dir=fixture_home)
         self.addCleanup(self.tmp.cleanup)
@@ -56,11 +59,23 @@ class ReleaseTests(unittest.TestCase):
             self.write(name, raw)
         return files
 
+    def v2_release_fixture(self):
+        self.runtime_fixture()
+        names = (self.root / "tools/public-files.txt").read_text(encoding="utf-8").splitlines()
+        self.manifest([*names, *V2_LUA, DEPENDENCY_RULES, "CMakeLists.txt", "THIRD_PARTY.md", "src/v2/main.c"])
+        for name in V2_LUA:
+            self.write(name, "return {}\n")
+        self.write(DEPENDENCY_RULES, (PROJECT / DEPENDENCY_RULES).read_bytes())
+        self.write("CMakeLists.txt", "# Synthetic build metadata.\n")
+        self.write("THIRD_PARTY.md", "Public fixture notices.\n")
+        self.write("src/v2/main.c", "int main(void) { return 0; }\n")
+        self.write("src/main.c", "int main(void) { return 0; }\n")
+
     def release(self, *args):
         return subprocess.run(
             [sys.executable, "-B", str(self.root / "tools" / "release.py"), *args],
             cwd=self.sandbox, capture_output=True, text=True, encoding="utf-8",
-            check=False, timeout=45,
+            check=False, timeout=240,
         )
 
     def artifacts(self, name=SOURCE, output="dist"):
@@ -70,8 +85,8 @@ class ReleaseTests(unittest.TestCase):
 
     def assert_package(self, result, name=SOURCE, output="dist"):
         archive, digest = self.artifacts(name, output)
-        self.assertTrue(archive.is_file(), "PKG-01 expected source artifact")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(archive.is_file(), "PKG-01 expected the requested artifact")
         payload = archive.read_bytes()
         self.assertEqual(
             digest.read_text(encoding="ascii").split(),
@@ -131,6 +146,55 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(archive.namelist(), sorted(files))
             for name, raw in files.items():
                 self.assertEqual(archive.read(name), raw.replace(b"\r\n", b"\n"))
+
+    def test_pkg01_v2_public_inputs_and_pkg03_lua_scan(self):
+        self.v2_release_fixture()
+        snake = "thread_" + "id"
+        camel = "thread" + "Id"
+        self.write("lua/codex.lua", f"return {{{snake} = row.id, {camel} = target}}\n")
+        slash = chr(92) * 2
+        self.write("src/v2/main.c", '#include <wchar.h>\n'
+                   f'const wchar_t suffix[] = L"{slash}lua{slash}policy.lua";\n'
+                   'int main(void) { return 0; }\n')
+        self.write(".local/邮局测试.db", b"private fixture")
+        payload = self.assert_package(self.release())
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            self.assertIn("src/v2/main.c", archive.namelist())
+            self.assertIn(DEPENDENCY_RULES, archive.namelist())
+            self.assertIn("THIRD_PARTY.md", archive.namelist())
+            self.assertEqual([name for name in archive.namelist() if name.startswith("lua/")], V2_LUA)
+            self.assertNotIn(".local/邮局测试.db", archive.namelist())
+        opaque = "sk-" + "p" * 44
+        self.write("lua/mail.lua", f'local fixture = "{opaque}"\nreturn {{}}\n')
+        result = self.release()
+        self.assert_withheld(result)
+        self.assertIn("credential at lua/mail.lua:1", result.stderr)
+        self.assertNotIn(opaque, result.stdout + result.stderr)
+
+    def test_pkg03_v2_source_syntax_keeps_sensitive_literals_blocked(self):
+        self.v2_release_fixture()
+        number = "8" * 12
+        self.write("lua/mail.lua", f'return {{thread_id = {number}}}\n')
+        result = self.release()
+        self.assert_withheld(result)
+        self.assertIn("account-id at lua/mail.lua:1", result.stderr)
+        self.write("lua/mail.lua", "return {}\n")
+        slash = chr(92) * 2
+        private = f"{slash * 2}box{slash}share{slash}fixture"
+        self.write("src/v2/main.c", f'const char *sample = "{private}";\n')
+        result = self.release()
+        self.assert_withheld(result)
+        self.assertIn("local-path at src/v2/main.c:1", result.stderr)
+        self.assertNotIn(private, result.stdout + result.stderr)
+
+    def test_pkg03_v2_offline_archive_digest_mismatch_blocks_before_build(self):
+        self.v2_release_fixture()
+        cache = ".local/v2/deps/archives/"
+        self.write(cache + DEPENDENCY_ARCHIVES[0], b"wrong archive fixture")
+        result = self.release("--runtime", "--offline")
+        self.assert_withheld(result, RUNTIME)
+        self.assertIn("dependency-digest", result.stderr)
+        self.assertNotIn("wrong archive fixture", result.stdout + result.stderr)
 
     def test_pkg03_secret_markers_withhold_stale_publication_without_leaking(self):
         cases = {
@@ -279,7 +343,7 @@ class ReleaseTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("gcc"), "GCC unavailable for runtime fixture")
     def test_pkg01_runtime_build_rejects_external_project_dependency(self):
         self.runtime_fixture()
-        self.write(".local/pkg/private.h", '#define FIXTURE_TEXT "not on the public list"\n')
+        self.write(".local/v2/package/private.h", '#define FIXTURE_TEXT "not on the public list"\n')
         self.write("src/main.c", '#include <stdio.h>\n#include "../../private.h"\n'
                    'int main(void) { puts(FIXTURE_TEXT); }\n')
         result = self.release("--runtime")
@@ -349,14 +413,28 @@ class ReleaseTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("gcc"), "GCC unavailable for runtime fixture")
     def test_pkg01_full_runtime_archive_includes_working_tool_entrypoints(self):
         files = self.copy_public_checkout()
-        payload = self.assert_package(self.release("--runtime"), RUNTIME)
+        cache = ".local/v2/deps/archives/"
+        for name in DEPENDENCY_ARCHIVES:
+            path = PROJECT / (cache + name)
+            if not path.is_file():
+                self.skipTest("V2 offline dependency archives unavailable")
+            self.write(cache + name, path.read_bytes())
+        if not all(shutil.which(tool) for tool in ("cmake", "ninja")):
+            self.skipTest("CMake or Ninja unavailable")
+        payload = self.assert_package(self.release("--runtime", "--offline"), RUNTIME)
         executable = "huaijin-post.exe" if os.name == "nt" else "huaijin-post"
+        v2_executable = "hjpost.exe" if os.name == "nt" else "hjpost"
         unpacked = self.sandbox / "运行 包"
         with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-            self.assertEqual(archive.namelist(), ["README.md", executable, *RUNTIME_TOOLS])
-            for member in ["README.md", *RUNTIME_TOOLS]:
+            public_text = ["README.md", "THIRD_PARTY.md", *RUNTIME_TOOLS, *V2_LUA]
+            self.assertEqual(archive.namelist(), sorted([*public_text, executable, v2_executable]))
+            for member in public_text:
                 self.assertEqual(archive.read(member), files[member].replace(b"\r\n", b"\n"))
             archive.extractall(unpacked)
+        app = unpacked / v2_executable
+        app.chmod(0o755)
+        result = subprocess.run([str(app), "--help"], cwd=self.sandbox, capture_output=True, check=True, timeout=10)
+        self.assertIn(b"hjpost", result.stdout)
         for tool in RUNTIME_TOOLS:
             result = subprocess.run(
                 [sys.executable, "-B", str(unpacked / tool), "--help"],

@@ -5,6 +5,7 @@ cmake_minimum_required(VERSION 3.21)
 if(CMAKE_HOST_WIN32 AND DEFINED CMAKE_C_COMPILER AND
    "${CMAKE_SOURCE_DIR}${CMAKE_BINARY_DIR}$ENV{TEMP}$ENV{TMP}$ENV{TMPDIR}" MATCHES "[^ -~]")
     get_filename_component(post_compiler_name "${CMAKE_C_COMPILER}" NAME)
+    string(TOLOWER "${post_compiler_name}" post_compiler_name)
     if(post_compiler_name MATCHES "^(.*-)?gcc(\\.exe)?$")
         execute_process(
             COMMAND "${CMAKE_C_COMPILER}" -dumpmachine
@@ -14,6 +15,8 @@ if(CMAKE_HOST_WIN32 AND DEFINED CMAKE_C_COMPILER AND
             ERROR_QUIET
         )
         if(post_compiler_result EQUAL 0 AND post_compiler_target MATCHES "mingw")
+            # Keep GCC compiler-ID intermediates in its relative working directory.
+            list(APPEND CMAKE_C_COMPILER_ID_FLAGS_ALWAYS "-save-temps=obj")
             set(post_link_specs "${CMAKE_BINARY_DIR}/huaijin-mingw-link.specs")
             file(WRITE "${post_link_specs}" "*linker:\nld\n\n")
             string(APPEND CMAKE_C_FLAGS_INIT " \"-pipe\" -fno-use-linker-plugin \"-specs=${post_link_specs}\"")
@@ -21,7 +24,7 @@ if(CMAKE_HOST_WIN32 AND DEFINED CMAKE_C_COMPILER AND
     endif()
 endif()
 
-project(huaijin-post VERSION 0.1.0 LANGUAGES C)
+project(huaijin-post VERSION 0.2.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -51,4 +54,79 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
             target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
         endif()
     endforeach()
+endif()
+
+include(cmake/HuaijinDependencies.cmake)
+hjpost_add_dependencies("${CMAKE_CURRENT_SOURCE_DIR}")
+
+set(hjpost_sources
+    src/v2/codex.c
+    src/v2/codex_win.h
+    src/v2/json.c
+    src/v2/main.c
+    src/v2/policy.c
+    src/v2/runtime.h
+    src/v2/store.c)
+add_executable(hjpost ${hjpost_sources})
+target_include_directories(hjpost PRIVATE src/v2)
+target_link_libraries(hjpost PRIVATE hjpost_deps)
+if(WIN32)
+    target_link_libraries(hjpost PRIVATE bcrypt shell32 advapi32 ws2_32)
+endif()
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(hjpost PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
+elseif(MSVC)
+    target_compile_options(hjpost PRIVATE /utf-8)
+endif()
+
+set(hjpost_lua_scripts
+    lua/codex.lua
+    lua/common.lua
+    lua/mail.lua
+    lua/main.lua
+    lua/policy.lua
+    lua/registry.lua
+    lua/service.lua)
+list(TRANSFORM hjpost_lua_scripts PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
+foreach(script IN LISTS hjpost_lua_scripts)
+    if(NOT EXISTS "${script}")
+        message(FATAL_ERROR "Missing required hjpost Lua resource: ${script}")
+    endif()
+endforeach()
+
+add_custom_target(hjpost_lua_resources ALL
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:hjpost>/lua"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        ${hjpost_lua_scripts} "$<TARGET_FILE_DIR:hjpost>/lua"
+    DEPENDS ${hjpost_lua_scripts}
+    VERBATIM)
+add_dependencies(hjpost hjpost_lua_resources)
+
+install(TARGETS hjpost RUNTIME DESTINATION .)
+install(FILES ${hjpost_lua_scripts} DESTINATION lua)
+install(FILES THIRD_PARTY.md DESTINATION .)
+
+if(BUILD_TESTING)
+    find_package(Python3 3.9 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        set(hjpost_v2_tests test_v2_codex test_v2_policy test_v2_runtime)
+        if(CMAKE_HOST_WIN32 AND WIN32)
+            list(APPEND hjpost_v2_tests test_v2_host test_v2_mail test_v2_registry test_v2_service)
+        else()
+            message(STATUS "V2 native Codex host tests require Windows; running the remaining V2 integration tests")
+        endif()
+
+        set(hjpost_test_tmp "${CMAKE_CURRENT_SOURCE_DIR}/.local/v2/ctest")
+        file(MAKE_DIRECTORY "${hjpost_test_tmp}")
+        add_test(NAME V2-unittest
+            COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v ${hjpost_v2_tests}
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+        set_tests_properties(V2-unittest PROPERTIES
+            LABELS V2
+            REQUIRED_FILES "$<TARGET_FILE:hjpost>;$<TARGET_FILE_DIR:hjpost>/lua/main.lua"
+            ENVIRONMENT "HJPOST_TEST_EXE=$<TARGET_FILE:hjpost>;HJPOST_TEST_LUA=;HJPOST_HOST_TEST_DRIVER=;HJPOST_OFFLINE=ON;TEMP=${hjpost_test_tmp};TMP=${hjpost_test_tmp};TMPDIR=${hjpost_test_tmp}"
+            TIMEOUT 300)
+    else()
+        message(STATUS "Python 3.9 or newer is required to register V2 unittest in CTest")
+    endif()
 endif()

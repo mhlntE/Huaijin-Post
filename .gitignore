@@ -3,12 +3,22 @@
 !/.gitattributes
 !/README.md
 !/BDD.md
+!/THIRD_PARTY.md
 !/CMakeLists.txt
 
 !/src/
 /src/*
 !/src/main.c
 !/src/post.c
+!/src/v2/
+/src/v2/*
+!/src/v2/codex_win.h
+!/src/v2/codex.c
+!/src/v2/json.c
+!/src/v2/main.c
+!/src/v2/policy.c
+!/src/v2/runtime.h
+!/src/v2/store.c
 !/include/
 /include/*
 !/include/huaijin_post.h
@@ -18,12 +28,34 @@
 !/tests/test_codex_probe.py
 !/tests/test_codex_roster.py
 !/tests/test_release.py
+!/tests/test_v2_codex.py
+!/tests/test_v2_host.py
+!/tests/test_v2_mail.py
+!/tests/test_v2_policy.py
+!/tests/test_v2_registry.py
+!/tests/test_v2_runtime.py
+!/tests/test_v2_service.py
+!/tests/v2_fixture.py
 !/tools/
 /tools/*
 !/tools/codex_probe.py
 !/tools/codex_roster.py
 !/tools/release.py
 !/tools/public-files.txt
+
+!/lua/
+/lua/*
+!/lua/main.lua
+!/lua/common.lua
+!/lua/codex.lua
+!/lua/registry.lua
+!/lua/mail.lua
+!/lua/policy.lua
+!/lua/service.lua
+
+!/cmake/
+/cmake/*
+!/cmake/HuaijinDependencies.cmake
 
 # 本机数据、密钥、日志和构建产物始终排除。
 **/.local/

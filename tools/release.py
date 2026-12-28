@@ -1,6 +1,6 @@
 """Build a reproducible, allowlisted public release for Huaijin Post."""
 import argparse
-from hashlib import sha256
+from hashlib import sha256, sha3_256
 from io import BytesIO
 from itertools import chain
 import os
@@ -18,10 +18,22 @@ from zipfile import ZIP_STORED, ZipFile, ZipInfo
 MANIFEST = "tools/public-files.txt"
 SOURCE_REQUIRED = {"README.md", MANIFEST, "tools/release.py"}
 RUNTIME_FILES = {"README.md", "tools/codex_probe.py", "tools/codex_roster.py"}
-ROOT_FILES = SOURCE_REQUIRED | RUNTIME_FILES | {
+V2_LUA = {f"lua/{name}.lua" for name in ("codex", "common", "mail", "main", "policy", "registry", "service")}
+V2_BUILD_RULES = "cmake/HuaijinDependencies.cmake"
+V2_NOTICES = "THIRD_PARTY.md"
+V2_BUILD_FILES = {V2_BUILD_RULES, V2_NOTICES, "CMakeLists.txt", "src/v2/main.c"} | V2_LUA
+DEPENDENCY_CACHE = (".local", "v2", "deps", "archives")
+DEPENDENCY_DIGEST = {"SHA256": sha256, "SHA3_256": sha3_256}
+DEPENDENCY_NAMES = {"cJSON-1.7.19.tar.gz", "lua-5.5.1.tar.gz", "sqlite-amalgamation-3550000.zip"}
+DEPENDENCY_PIN = re.compile(
+    r'(?m)^[ \t]*hjpost_fetch_dependency\("\$\{cache\}"\s+"https://[^"]+"\s+'
+    r'"([A-Za-z0-9_.-]+)"\s+(SHA256|SHA3_256)\s+"([0-9a-f]{64})"'
+)
+ROOT_FILES = SOURCE_REQUIRED | RUNTIME_FILES | V2_LUA | {
     ".gitattributes", ".gitignore", "BDD.md", "CMakeLists.txt", "LICENSE",
+    V2_BUILD_RULES, V2_NOTICES, "tests/v2_fixture.py",
 }
-CODE_FILE = re.compile(r"(?:include/[A-Za-z0-9_-]+\.h|src/[A-Za-z0-9_-]+\.[ch]|tests/test_[A-Za-z0-9_-]+\.(?:c|py))")
+CODE_FILE = re.compile(r"(?:include/[A-Za-z0-9_-]+\.h|src/(?:v2/)?[A-Za-z0-9_-]+\.[ch]|tests/test_[A-Za-z0-9_-]+\.(?:c|py))")
 COMPONENT = re.compile(r"[A-Za-z0-9_.-]+")
 RESERVED = re.compile(r"(?i:CON|PRN|AUX|NUL|(?:COM|LPT)[0-9])(?:\.|$)")
 MAX_SOURCE = 8 * 1024 * 1024
@@ -29,6 +41,8 @@ MAX_PAYLOAD = 64 * 1024 * 1024
 MAX_ZIP = MAX_PAYLOAD + 1024 * 1024
 ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 EXECUTABLE = "huaijin-post.exe" if os.name == "nt" else "huaijin-post"
+V2_EXECUTABLE = "hjpost.exe" if os.name == "nt" else "hjpost"
+RUNTIME_BINARIES = {EXECUTABLE, V2_EXECUTABLE}
 BINARY_MAGIC = (b"MZ", b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf")
 BINARY_DRIVE_PATH = re.compile(r"(?i)[a-z]:(?:\\+|/(?!/))(?=[\w.$~-])")
 EXAMPLE = re.compile(
@@ -57,7 +71,7 @@ RULES = (
     )),
     ("local-path", re.compile(
         r"(?i)(?<![\w])(?:[a-z]:[\\/]+(?=[\w.$~-])|"
-        r"\\{2,4}(?:[?.][\\/]|[\w][\w.-]*[\\/]+)|"
+        r"\\{2,4}(?:[?.][\\/]+(?:UNC[\\/]+)?[\w.-]+[\\/]+|[\w][\w.-]*[\\/]+)(?=[\w.$~-])|"
         r"file:" r"//(?=[^\s\"'<>])|"
         r"/(?:home|users|root|tmp|private|mnt|media|volumes|workspaces?|opt|var/(?:tmp|folders))/(?=[\w.]))"
     )),
@@ -71,7 +85,7 @@ RULES = (
 def assigned_value(keys):
     return re.compile(
         rf"""(?im)\b(?:{keys})\b["']?[ \t]*[:=][ \t]*"""
-        r"""(?:"([^"\r\n]{6,})"|'([^'\r\n]{6,})'|([A-Za-z0-9_.-]{6,})(?=[ \t]*(?:[,;#]|$)))"""
+        r"""(?:"([^"\r\n]{6,})"|'([^'\r\n]{6,})'|([A-Za-z0-9_.-]{6,})(?=[ \t]*(?:[,;#)}]|\]|$)))"""
     )
 
 
@@ -88,6 +102,7 @@ VALUE_RULES = (
         r"transcript|raw[_-]?dialogue|conversation[_-]?text|private[_-]?message|message[_-]?content|chat[_-]?content"
     )),
 )
+LUA_REFERENCE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 
 
 class ReleaseError(Exception):
@@ -156,10 +171,18 @@ def read_file(root, parts, location, limit):
         raise ReleaseError("unreadable-input", location) from None
 
 
-def scan_matches(text):
+def scan_matches(text, source_kind=""):
     for category, rule in RULES:
         for match in rule.finditer(text):
             if category == "account-id" and not match[0].replace("-", "").strip("0"):
+                continue
+            if (
+                category == "local-path" and source_kind in {".c", ".h"}
+                and match.start() > 0 and text[match.start() - 1] == '"'
+                and match[0].startswith("\\\\") and not match[0].startswith("\\\\\\")
+            ):
+                # In a C string exactly two source slashes encode one
+                # separator, not the opening pair of a network path.
                 continue
             yield category, match.start()
     for match in EMAIL.finditer(text):
@@ -176,6 +199,12 @@ def scan_matches(text):
     for category, rule in VALUE_RULES:
         for match in rule.finditer(text):
             value = next(group for group in match.groups() if group is not None)
+            if source_kind == ".lua" and category == "account-id" and match[3]:
+                prefix = text[text.rfind("\n", 0, match.start()) + 1:match.start()]
+                if "--" not in prefix and LUA_REFERENCE.fullmatch(value):
+                    # A bare Lua identifier is a code reference; quoted
+                    # account values and unquoted numeric values still scan.
+                    continue
             if not EXAMPLE.match(value):
                 yield category, match.start()
 
@@ -190,7 +219,7 @@ def scan_text(name, content):
         if char not in "\t\r\n" and unicodedata.category(char) in {"Cc", "Cf", "Cs"}:
             line = text.count("\n", 0, offset) + 1
             raise ReleaseError("non-text", f"{name}:{line}")
-    finding = min(scan_matches(text), key=lambda item: item[1], default=None)
+    finding = min(scan_matches(text, Path(name).suffix), key=lambda item: item[1], default=None)
     if finding:
         category, offset = finding
         raise ReleaseError(category, f"{name}:{text.count(chr(10), 0, offset) + 1}")
@@ -260,14 +289,112 @@ def collect_sources(root):
     return files
 
 
-def build_runtime(root, files):
-    if not RUNTIME_FILES <= files.keys():
-        raise ReleaseError("incomplete-manifest", "runtime files")
+def build_environment():
+    env = os.environ.copy()
+    env.update(TEMP=".", TMP=".", TMPDIR=".", SOURCE_DATE_EPOCH="315532800")
+    for key in (
+        "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "GCC_EXEC_PREFIX", "COMPILER_PATH",
+        "LIBRARY_PATH", "DEPENDENCIES_OUTPUT", "SUNPRO_DEPENDENCIES", "CC", "CFLAGS", "LDFLAGS",
+        "CMAKE_TOOLCHAIN_FILE", "CMAKE_PREFIX_PATH",
+    ):
+        env.pop(key, None)
+    return env
+
+
+def stage_dependency_archives(root, staging, rules, offline):
+    pins = DEPENDENCY_PIN.findall(rules.decode("utf-8"))
+    if len(pins) != len(DEPENDENCY_NAMES) or {name for name, _, _ in pins} != DEPENDENCY_NAMES:
+        raise ReleaseError("dependency-pins", V2_BUILD_RULES)
+    try:
+        cache = directory_path(root, DEPENDENCY_CACHE, "dependency cache")
+    except FileNotFoundError:
+        if offline:
+            raise ReleaseError("dependency-missing", "offline cache") from None
+        return False
+
+    missing = []
+    archives = directory_path(staging, DEPENDENCY_CACHE, "build cache", create=True)
+    for name, algorithm, digest in pins:
+        try:
+            path_info(cache / name, name)
+        except FileNotFoundError:
+            missing.append(name)
+            continue
+        content = read_file(root, [*DEPENDENCY_CACHE, name], name, MAX_SOURCE)
+        if DEPENDENCY_DIGEST[algorithm](content).hexdigest() != digest:
+            raise ReleaseError("dependency-digest", name)
+        (archives / name).write_bytes(content)
+    if missing and offline:
+        raise ReleaseError("dependency-missing", missing[0])
+    return not missing
+
+
+def verify_cmake_dependencies(root, staging, build_dir, files, dependencies):
+    prefix = staging / ".local" / "v2" / "deps" / "sources"
+    allowed = {(staging / name).resolve() for name in files}
+    entries = [line.strip() for line in dependencies.decode("utf-8").splitlines() if line.startswith("    ")]
+    if not entries:
+        raise ReleaseError("runtime-dependency", "Ninja")
+    for entry in entries:
+        path = (build_dir / entry).resolve()
+        if path.is_relative_to(root) and path not in allowed and not path.is_relative_to(prefix):
+            raise ReleaseError("runtime-dependency", "Ninja")
+
+
+def build_v2_runtime(root, files, scratch, offline):
+    if not V2_BUILD_FILES <= files.keys():
+        raise ReleaseError("incomplete-manifest", "V2 runtime files")
+    with tempfile.TemporaryDirectory(prefix="build-v2-", dir=scratch) as directory:
+        staging = Path(directory)
+        for name, content in files.items():
+            target = staging / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+        use_offline = stage_dependency_archives(root, staging, files[V2_BUILD_RULES], offline)
+        cmake, ninja, gcc = (shutil.which(tool) for tool in ("cmake", "ninja", "gcc"))
+        if not all((cmake, ninja, gcc)):
+            raise ReleaseError("runtime-build-unavailable", "CMake/Ninja/GCC")
+        env = build_environment()
+        env["CFLAGS"] = f'-Werror=date-time "-ffile-prefix-map={staging.as_posix()}=."'
+        env["LDFLAGS"] = "-s -Wl,--no-insert-timestamp" if os.name == "nt" else "-s"
+        compiler = Path(gcc).as_posix()
+
+        def run_build(argv, step, *, capture=False):
+            result = subprocess.run(
+                argv, cwd=staging, env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, check=False, timeout=180,
+            )
+            if result.returncode:
+                raise ReleaseError("runtime-build-failed", step)
+            return result.stdout
+
+        run_build(
+            [cmake, "-S", ".", "-B", "build", "-G", "Ninja", f"-DCMAKE_C_COMPILER={compiler}",
+             "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_TESTING=OFF",
+             f"-DHJPOST_OFFLINE={'ON' if use_offline else 'OFF'}"],
+            "CMake configure",
+        )
+        run_build(
+            [cmake, "--build", "build", "--target", "hjpost", "huaijin-post", "--parallel", "2"],
+            "CMake compile",
+        )
+        dependencies = run_build([ninja, "-C", "build", "-t", "deps"], "Ninja dependencies", capture=True)
+        verify_cmake_dependencies(root, staging, staging / "build", files, dependencies)
+
+        binaries = {}
+        for name in RUNTIME_BINARIES:
+            binary = read_file(staging, ["build", name], name, MAX_SOURCE)
+            scan_binary(name, binary)
+            binaries[name] = binary
+    return binaries
+
+
+def build_legacy_runtime(files, scratch):
     compiler = shutil.which("gcc")
     sources = [name for name in files if name.startswith("src/") and name.endswith(".c")]
     if compiler is None or not sources:
         raise ReleaseError("runtime-build-unavailable", "GCC C23")
-    scratch = directory_path(root, [".local", "pkg"], "runtime build", create=True)
     with tempfile.TemporaryDirectory(prefix="build-", dir=scratch) as staging:
         staging = Path(staging)
         for name in files:
@@ -275,11 +402,8 @@ def build_runtime(root, files):
                 target = staging / name
                 target.parent.mkdir(exist_ok=True)
                 target.write_bytes(files[name])
-        env = os.environ.copy()
-        env.update(TEMP=".", TMP=".", TMPDIR=".", SOURCE_DATE_EPOCH="315532800")
-        for key in ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "GCC_EXEC_PREFIX",
-                    "COMPILER_PATH", "LIBRARY_PATH", "DEPENDENCIES_OUTPUT", "SUNPRO_DEPENDENCIES"):
-            env.pop(key, None)
+        env = build_environment()
+
         def run_compiler(arguments):
             result = subprocess.run(
                 [compiler, *arguments], cwd=staging, env=env, stdin=subprocess.DEVNULL,
@@ -317,7 +441,20 @@ def build_runtime(root, files):
         run_compiler(["-s", *link_flags, *objects, "-o", EXECUTABLE])
         binary = read_file(staging, [EXECUTABLE], EXECUTABLE, MAX_SOURCE)
         scan_binary(EXECUTABLE, binary)
-    return {name: files[name] for name in RUNTIME_FILES} | {EXECUTABLE: binary}
+    return {EXECUTABLE: binary}
+
+
+def build_runtime(root, files, offline):
+    if not RUNTIME_FILES <= files.keys():
+        raise ReleaseError("incomplete-manifest", "runtime files")
+    scratch = directory_path(root, [".local", "v2", "package"], "runtime build", create=True)
+    if V2_BUILD_RULES in files or V2_NOTICES in files or any(name.startswith(("src/v2/", "lua/")) for name in files):
+        binaries = build_v2_runtime(root, files, scratch, offline)
+        runtime_files = RUNTIME_FILES | V2_LUA | {V2_NOTICES}
+    else:
+        binaries = build_legacy_runtime(files, scratch)
+        runtime_files = RUNTIME_FILES
+    return {name: files[name] for name in runtime_files} | binaries
 
 
 def zip_payload(files):
@@ -326,7 +463,7 @@ def zip_payload(files):
         for name, content in sorted(files.items()):
             member = ZipInfo(name, ZIP_EPOCH)
             member.create_system = 3
-            permission = 0o755 if name == EXECUTABLE else 0o644
+            permission = 0o755 if name in RUNTIME_BINARIES else 0o644
             member.external_attr = (stat.S_IFREG | permission) << 16
             archive.writestr(member, content)
     return buffer.getvalue()
@@ -345,13 +482,13 @@ def verify_zip(archive_bytes, files, expected_digest):
             content = archive.read(member)
             if content != files[name]:
                 raise ReleaseError("changed-member", name)
-            if name == EXECUTABLE:
+            if name in RUNTIME_BINARIES:
                 scan_binary(name, content)
             else:
                 scan_text(name, content)
 
 
-def build_release(root, output_parts, runtime):
+def build_release(root, output_parts, runtime, offline=False):
     output = directory_path(root, output_parts, "output directory", create=True)
     output_identity = output.lstat()
     package = "huaijin-post-runtime.zip" if runtime else "huaijin-post-source.zip"
@@ -377,7 +514,7 @@ def build_release(root, output_parts, runtime):
         remove_publication()
         files = collect_sources(root)
         if runtime:
-            files = build_runtime(root, files)
+            files = build_runtime(root, files, offline)
         content = zip_payload(files)
         digest = sha256(content).hexdigest()
         digest_bytes = f"{digest}  {package}\n".encode("ascii")
@@ -407,16 +544,19 @@ def build_release(root, output_parts, runtime):
 
 def main(argv=None):
     parser = Arguments(description=__doc__)
-    parser.add_argument("--runtime", action="store_true", help="build the native C23 executable and bundle the experiment tools")
+    parser.add_argument("--runtime", action="store_true", help="rebuild and bundle the native programs and runtime resources")
+    parser.add_argument("--offline", action="store_true", help="build using only verified local dependency archives")
     parser.add_argument("--output-dir", default="dist", help="project-relative output directory (default: dist)")
     try:
         args = parser.parse_args(argv)
+        if args.offline and not args.runtime:
+            raise ReleaseError("invalid-arguments", "command line")
         try:
             output_parts = split_path(args.output_dir)
         except ValueError:
             raise ReleaseError("unsafe-output", "output directory") from None
         root = Path(__file__).resolve().parents[1]
-        package, digest = build_release(root, output_parts, args.runtime)
+        package, digest = build_release(root, output_parts, args.runtime, args.offline)
     except ReleaseError as error:
         print(f"release blocked: {error}", file=sys.stderr)
         return 1
