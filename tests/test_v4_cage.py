@@ -113,6 +113,97 @@ int __wrap_fstat(int file, struct stat *info) {
 
 
 @unittest.skipUnless(os.name == "nt", "Windows Cage host")
+class CageCliTests(unittest.TestCase):
+    """Windows post office and a real WSL client. No desktop evidence is asserted."""
+
+    def test_separate_cage_cli_processes_and_windows_cli_without_mcp(self):
+        from v2_fixture import V2Case
+        if not shutil.which("wsl.exe"):
+            self.skipTest("WSL Ubuntu-24.04 required")
+        fx = V2Case()
+        fx.fixture_epoch = "g6"
+        fx.fixture_dir = "cli-main/cage"
+        fx.setUp()
+        self.addCleanup(fx.doCleanups)
+        fx.run_post("--operator", "init", fx.workspace, "Project", "lab", "--local-only")
+        file = fx.base / "windows.seat"
+        seat = fx.run_post("--operator", "pair-cli", "claude-code", "Project Windows", "lab", "windows", file)
+        local_env = {"HJPOST_SEAT_FILE": str(file)}
+        channel = fx.workspace / "channel-a"
+        args = ("--operator", "cage-cli", "Project Cage", "lab", "guest")
+        fx.run_post(*args, fx.base / "wrong", ok=False)
+        self.assertFalse((fx.base / "wrong").exists())
+        wsl = ["wsl.exe", "-d", "Ubuntu-24.04", "--cd", str(fx.base), "--exec"]
+        linux = subprocess.check_output([*wsl, "/usr/bin/pwd"], encoding="utf-8", timeout=15).strip()
+        assert linux and linux.endswith(fx.base.name)
+        shutil.copy2(ROOT / "src/v2/cage.c", fx.base / "cage.c")
+        guest = os.getenv("HJPOST_TEST_CAGE_CLI")
+        if guest:
+            shutil.copy2(guest, fx.base / "hjpost")
+        else:
+            subprocess.run([*wsl, "/usr/bin/env", f"TMPDIR={linux}", "/usr/bin/cc", "-std=c2x", "-static",
+                            "-DHJPOST_CAGE_GUEST", "cage.c", "-o", "hjpost"], check=True, timeout=35,
+                           capture_output=True)
+
+        def remote(*values, ok=True):
+            path = linux + "/" + channel.relative_to(fx.base).as_posix()
+            result = subprocess.run([*wsl, "/usr/bin/env", "-i", f"HJPOST_CAGE_CLI={path}", "./hjpost", *values],
+                                    encoding="utf-8", capture_output=True, timeout=35)
+            self.assertEqual(result.returncode == 0, ok, (result.stdout, result.stderr))
+            reply = json.loads(result.stdout)
+            self.assertIs(reply["ok"], ok)
+            return reply
+
+        def local(*values):
+            return fx.run_post(*values, env=local_env)
+
+        with subprocess.Popen(fx.command(*args, channel), cwd=fx.base, env=fx.child_env(),
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as host:
+            try:
+                deadline = time.monotonic() + 10
+                while not (channel / "hjpost-cage-v1.cli").is_file():
+                    self.assertIsNone(host.poll(), "missing CLI-only transport")
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
+                remote("--operator", "discover", ok=False)
+                remote("send", "other", "unbound", "data", ok=False)
+                self.assertEqual(fx.run_post("discover")["count"], 2)
+                rows = fx.run_post("roster")["threads"]
+                target = next(row for row in rows if row["platform"] == "claude-cage")
+                self.assertEqual(target["kind"], "agent_cli")
+                for label, endpoint, run in [("host", seat, local), ("guest", target, remote)]:
+                    binding = fx.run_post("appoint", label, "agent-" + label, endpoint["thread_id"], 0)
+                    fx.run_post("tick")
+                    self.assertEqual(run("next")["ref"], binding["ref"])
+                    run("confirm", binding["ref"])
+                    fx.run_post("tick")
+                    self.assertEqual(run("whoami")["role"], label)
+                for sender, receiver, to in [(remote, local, "host"), (local, remote, "guest")]:
+                    body = '邮局 CLI "quoted" \\ 文字 ' + to
+                    sent = sender("send", to, "key-1", body)
+                    self.assertEqual(sent["evidence"], "cli_action")
+                    fx.run_post("tick")
+                    notice = receiver("next")
+                    read = receiver("receive", notice["ref"])
+                    self.assertEqual(read["body"], body)
+                    receiver("ack", notice["ref"], read["receipt_code"])
+                    fx.run_post("tick")
+                    final = sender("status", sent["ref"])
+                    self.assertEqual((final["state"], final["receipt_source"]), ("acknowledged", "cli_action"))
+                self.assertEqual(remote("disconnect")["state"], "closed")
+                out, err = host.communicate(timeout=10)
+                self.assertEqual(host.returncode, 0, (out, err))
+                self.assertTrue(json.loads(out)["ok"])
+            finally:
+                if host.poll() is None:
+                    host.kill()
+                    host.wait(timeout=10)
+        self.assertEqual(fx.run_post("discover")["count"], 1)
+        self.assertFalse(list(channel.glob("*.data")))
+        self.assertFalse(list(channel.glob("*.ready")))
+        self.assertFalse(list(channel.glob("*.seat")))
+
+
 class CageTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

@@ -24,7 +24,7 @@ if(CMAKE_HOST_WIN32 AND DEFINED CMAKE_C_COMPILER AND
     endif()
 endif()
 
-project(huaijin-post VERSION 0.5.0 LANGUAGES C)
+project(huaijin-post VERSION 0.5.1 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -152,6 +152,7 @@ add_dependencies(hjpost hjpost_lua_resources)
 install(TARGETS hjpost RUNTIME DESTINATION .)
 install(FILES ${hjpost_lua_scripts} DESTINATION lua)
 install(FILES THIRD_PARTY.md DESTINATION .)
+install(FILES licenses/musl-COPYRIGHT.txt DESTINATION licenses)
 
 if(BUILD_TESTING)
     find_package(Python3 3.9 COMPONENTS Interpreter QUIET)
@@ -193,6 +194,19 @@ if(BUILD_TESTING)
         hjpost_add_unittest(V5-grok-unittest V5 120 test_v5_grok)
         set_tests_properties(V5-grok-unittest PROPERTIES
             FAIL_REGULAR_EXPRESSION "OK [(]skipped=[1-9][0-9]*[)]")
+        if(CMAKE_HOST_UNIX)
+            set(cage_launcher_test_temp "${CMAKE_CURRENT_BINARY_DIR}/cage-launcher-test-tmp")
+            file(MAKE_DIRECTORY "${cage_launcher_test_temp}")
+            add_test(NAME V5-cage-launcher-unittest
+                COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v test_v5_cage_launcher
+                WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+            set_tests_properties(V5-cage-launcher-unittest PROPERTIES
+                LABELS V5
+                REQUIRED_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tools/cage/guest-launcher.sh"
+                ENVIRONMENT "TMPDIR=${cage_launcher_test_temp};TMP=${cage_launcher_test_temp};TEMP=${cage_launcher_test_temp}"
+                FAIL_REGULAR_EXPRESSION "OK [(]skipped=[1-9][0-9]*[)]"
+                TIMEOUT 45)
+        endif()
         hjpost_add_unittest(V4-storage-unittest V4 120 test_v4_writer test_v4_reads)
         set_tests_properties(V4-storage-unittest PROPERTIES
             FAIL_REGULAR_EXPRESSION "OK [(]skipped=[1-9][0-9]*[)]")
@@ -208,6 +222,9 @@ if(BUILD_TESTING)
                 FAIL_REGULAR_EXPRESSION "OK [(]skipped=[1-9][0-9]*[)]")
             hjpost_add_unittest(V5-antigravity-unittest V5 120 test_v5_antigravity)
             set_tests_properties(V5-antigravity-unittest PROPERTIES
+                FAIL_REGULAR_EXPRESSION "OK [(]skipped=[1-9][0-9]*[)]")
+            hjpost_add_unittest(V5-antigravity-standby-unittest V5 120 test_antigravity_standby)
+            set_tests_properties(V5-antigravity-standby-unittest PROPERTIES
                 FAIL_REGULAR_EXPRESSION "OK [(]skipped=[1-9][0-9]*[)]")
             hjpost_add_unittest(V5-cage-gui-unittest V5 120 test_v5_cage_gui)
             set_property(TEST V5-cage-gui-unittest APPEND PROPERTY REQUIRED_FILES

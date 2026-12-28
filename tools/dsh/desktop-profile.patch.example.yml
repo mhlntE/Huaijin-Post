@@ -1,0 +1,13 @@
+# Add this row to the authorized Desktop profile's existing cordis.patch.yml.
+- insert:
+    - id: hjpost-dsh-gui
+      name: hjpost-dsh-gui
+      config:
+        executable: "<absolute path to hjpost executable>"
+        home: "<absolute path to initialized mail home>"
+        scope: example-authorized-desktop-profile
+        seats:
+          - nativeId: example-existing-native-session-a
+            title: Project authorized seat A
+          - nativeId: example-existing-native-session-b
+            title: Project authorized seat B

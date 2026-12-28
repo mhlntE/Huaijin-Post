@@ -30,7 +30,10 @@ end
 
 function H.annotate(roster_result)
     local origins = {}
-    for _, record in ipairs(hj.sql("SELECT thread_id, platform, kind FROM managed_hosts")) do
+    for _, record in ipairs(hj.sql([[
+        SELECT h.thread_id, h.platform, h.kind, e.lease_generation, e.lease_until
+        FROM managed_hosts h LEFT JOIN bridge_endpoints e ON h.thread_id = e.thread_id
+    ]])) do
         origins[record.thread_id] = record
     end
     for _, thread in ipairs(roster_result.threads) do
@@ -38,6 +41,15 @@ function H.annotate(roster_result)
         if origin then
             thread.platform = origin.platform
             thread.kind = origin.kind
+            if origin.kind == "agent_cli" then
+                thread.seat_generation = origin.lease_generation
+                thread.native_liveness = "unknown"
+                if not origin.lease_until or origin.lease_until <= hj.now() then
+                    thread.connection = "disconnected"
+                else
+                    thread.connection = origin.lease_until == math.maxinteger and "paired" or "channel"
+                end
+            end
         else
             local native = thread.source == "cli" or thread.source == "vscode" or thread.source == "appServer"
             thread.platform = native and "codex" or "unknown"

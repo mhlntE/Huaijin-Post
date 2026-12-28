@@ -26,10 +26,13 @@ local function hex32(value)
     return value ~= nil and #value == 32 and value:match("^[0-9a-f]+$")
 end
 
-local function approved_notice(prompt, final)
+local function approved_notice(prompt, final, cli_route)
     if type(prompt) ~= "string" or #prompt ~= 46
         or type(final) ~= "string" or #final > 82 then return false end
     local verb, ref = prompt:match("^HJPOST/1 ([A-Z]+) ([a-f0-9]+)$")
+    if cli_route then
+        return hex32(ref) and (verb == "MAIL" or verb == "BIND") and final == "HJPOST/1 DONE " .. ref
+    end
     local outcome, ref_final, token = final:match("^HJPOST/1 ([A-Z]+) ([a-f0-9]+) ([a-f0-9]+)$")
     if not hex32(ref) or not hex32(ref_final) or not hex32(token) then return false end
     return (verb == "BIND" and outcome == "BOUND" and ref == ref_final)
@@ -61,8 +64,9 @@ local function result(state, reason, turn_id)
     return {state = state, reason = reason, turn_id = turn_id, record_eligible = false}
 end
 
-local function reserve(native_id, request_id, notice)
+local function reserve(native_id, request_id, notice, cli_route)
     return C.tx(function()
+        if cli_route then C.need(cli_route(notice), "cage_gui_route_changed") end
         hj.sql([[
             CREATE TABLE IF NOT EXISTS cage_gui_submission (
                 native_id TEXT NOT NULL,
@@ -90,6 +94,7 @@ function M.connect(options, execute)
         executable = options.executable, workspace = options.workspace, native_id = options.native_id,
         terminal_id = options.terminal_id, timeout = options.timeout,
     }
+    local cli_route = options.cli_route
     execute = execute or hj.client_run
     local attempted, prepared = false, nil
 
@@ -109,7 +114,8 @@ function M.connect(options, execute)
         end
         local decoded, envelope = pcall(hj.decode, raw)
         if not decoded or type(envelope) ~= "table" or envelope.protocol ~= 1
-            or envelope.version ~= "0.2.8" or envelope.status ~= "completed"
+            or envelope.version ~= "0.2.8"
+            or (envelope.status ~= "completed" and envelope.status ~= "accepted")
             or type(envelope.data) ~= "table" or envelope.data.http_status ~= 200
             or type(envelope.data.body) ~= "table" then
             return nil, "cage_gui_outcome_unknown"
@@ -123,7 +129,7 @@ function M.connect(options, execute)
         if attempted then return nil, "cage_gui_already_attempted" end
         if type(authorization) ~= "table" or authorization.native_id ~= fixed.native_id
             or not uuid4(authorization.request_id) or authorization.request_id == fixed.native_id
-            or not approved_notice(authorization.prompt, authorization.expected_final) then
+            or not approved_notice(authorization.prompt, authorization.expected_final, cli_route) then
             return nil, "cage_gui_authorization_invalid"
         end
         local prior, failure = request(false)
@@ -138,7 +144,10 @@ function M.connect(options, execute)
                 return nil, "cage_gui_notice_already_seen"
             end
         end
-        local written, reserved = pcall(reserve, fixed.native_id, authorization.request_id, authorization.prompt)
+        local written, reserved = pcall(reserve, fixed.native_id, authorization.request_id, authorization.prompt, cli_route)
+        if not written and (reserved == "cage_gui_route_changed" or reserved == "cli_notice_unavailable") then
+            return nil, "cage_gui_route_changed"
+        end
         if not written then return nil, "cage_gui_reservation_unavailable" end
         if not reserved then return nil, "cage_gui_notice_already_seen" end
         -- The short database transaction has committed before host I/O. A lost receipt keeps the entry.
@@ -164,41 +173,57 @@ function M.connect(options, execute)
         if count == nil or count < prepared.count or count > prepared.count + 1 then
             return nil, "cage_gui_history_unknown"
         end
+        local candidate = view.turns[prepared.count + 1]
         for index, turn in ipairs(prepared.turns) do
             local current = view.turns[index]
             if current.id ~= turn.id or current.prompt ~= turn.prompt
                 or current.text ~= turn.text or current.status ~= turn.status then
                 return nil, "cage_gui_history_changed"
             end
+            if candidate and candidate.id == turn.id then return nil, "cage_gui_history_unknown" end
         end
-        if count == prepared.count then return nil, "cage_gui_turn_pending" end
-        local turn = view.turns[count]
-        if turn.prompt ~= prepared.prompt or not id_token(turn.id) then
+        if not candidate then return nil, "cage_gui_turn_pending" end
+        if candidate.prompt ~= prepared.prompt or not id_token(candidate.id) then
             return nil, "cage_gui_turn_unknown"
         end
-        if turn.status == "running" or turn.status == "queued" then return nil, "cage_gui_turn_pending" end
-        if turn.status ~= "completed" or turn.text ~= prepared.final or turn.truncated then
+        if candidate.status == "running" or candidate.status == "queued" then return nil, "cage_gui_turn_pending" end
+        if candidate.status ~= "completed" or candidate.text ~= prepared.final or candidate.truncated then
             return nil, "cage_gui_turn_unknown"
         end
-        return result("turn_observed", nil, turn.id)
+        return result("turn_observed", nil, candidate.id)
     end
 
     return {send_once = send_once, observe = observe}
 end
 
-function M.run(executable, workspace, native_id, terminal_id, request_id, authorization)
+local function stdin_notice()
+    local line = hj.mcp_read(5000)
+    if type(line) ~= "string" or #line > 512 then return end
+    local decoded, input = pcall(hj.decode, line)
+    if not decoded or type(input) ~= "table" then return end
+    for key in pairs(input) do
+        if key ~= "notice" and key ~= "final" then return end
+    end
+    return input
+end
+
+function M.run(executable, workspace, native_id, terminal_id, request_id, authorization, scope, ref)
+    local input, cli_route
+    if scope then
+        local B = require("bridge")
+        local route = B.cli_notice("claude-cage", scope, ref)
+        C.need(route.native_id == native_id, "cage_gui_binding_invalid")
+        input = {notice = "HJPOST/1 " .. route.kind .. " " .. route.notice_ref,
+            final = "HJPOST/1 DONE " .. route.notice_ref}
+        cli_route = function(notice) return notice == input.notice and B.recheck_cli_notice(route) end
+    end
     local adapter, failure = M.connect({
         executable = executable, workspace = workspace, native_id = native_id, terminal_id = terminal_id,
-        visible_confirmed = authorization == "--authorize", timeout = 5000,
+        visible_confirmed = authorization == "--authorize", timeout = 5000, cli_route = cli_route,
     })
     if adapter == nil then return result("unknown", failure) end
-    local line = hj.mcp_read(5000)
-    if type(line) ~= "string" or #line > 512 then return result("unknown", "cage_gui_input_invalid") end
-    local decoded, input = pcall(hj.decode, line)
-    if not decoded or type(input) ~= "table" then return result("unknown", "cage_gui_input_invalid") end
-    for key in pairs(input) do
-        if key ~= "notice" and key ~= "final" then return result("unknown", "cage_gui_input_invalid") end
-    end
+    input = input or stdin_notice()
+    if not input then return result("unknown", "cage_gui_input_invalid") end
     local accepted
     accepted, failure = adapter.send_once({
         native_id = native_id, request_id = request_id, prompt = input.notice, expected_final = input.final,

@@ -1,5 +1,5 @@
 local C = {}
-local scoped_caller
+local scoped_caller, scoped_transaction
 
 function C.need(condition, code)
     if not condition then error(code, 0) end
@@ -14,7 +14,12 @@ end
 
 local function transaction(begin, fn)
     hj.sql(begin)
-    local ok, result = pcall(fn)
+    local ok, result
+    if scoped_transaction then
+        ok, result = pcall(scoped_transaction, fn)
+    else
+        ok, result = pcall(fn)
+    end
     if ok then
         local committed, commit_error = pcall(hj.sql, "COMMIT")
         if committed then return result end
@@ -66,12 +71,12 @@ function C.caller()
     return caller
 end
 
-function C.with_caller(thread_id, fn)
+function C.with_caller(thread_id, fn, in_transaction)
     C.uuid(thread_id)
-    local previous = scoped_caller
-    scoped_caller = thread_id
+    local previous, transaction_scope = scoped_caller, scoped_transaction
+    scoped_caller, scoped_transaction = thread_id, in_transaction
     local ok, result = pcall(fn)
-    scoped_caller = previous
+    scoped_caller, scoped_transaction = previous, transaction_scope
     if not ok then error(result, 0) end
     return result
 end

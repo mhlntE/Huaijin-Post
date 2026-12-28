@@ -195,6 +195,7 @@ end
 
 local bridge_sources = {
     station = {wake = "station_queue", receipt = "station_client"},
+    agent_cli = {wake = "cli_queue", receipt = "cli_action"},
     mcp = {wake = "mcp_pull_queue", receipt = "mcp_response"},
     gui = {wake = "gui_pull_queue", receipt = "native_gui"},
     widget = {wake = "widget_pull_queue", receipt = "widget_response"},
@@ -312,7 +313,8 @@ local function check_proof(cfg, job)
     local evidence
     if endpoint then
         evidence = B.prove(p.thread_id, p.final, p.notice, issue.at)
-        C.need(not evidence or evidence.source == endpoint.kind, "proof_source_mismatch")
+        C.need(not evidence or evidence.source == endpoint.kind or (p.kind == "send"
+            and endpoint.kind == "gui" and evidence.source == "agent_cli"), "proof_source_mismatch")
     elseif cfg.cli ~= "" then
         evidence = X.prove(cfg, p.thread_id, p.final, p.notice, issue.at)
     end
@@ -473,7 +475,7 @@ local function queued_wakes(ctx, managed)
     return hj.sql([[
         SELECT o.ref, o.kind, o.created FROM outbox o LEFT JOIN managed_hosts h ON o.target = h.thread_id
         WHERE (o.state = 'queued_local' OR (o.state = 'held' AND (o.updated <= ? OR o.updated > ?)))
-            AND COALESCE(h.kind IN ('station', 'mcp', 'gui', 'widget'), 0) = ?
+            AND COALESCE(h.kind IN ('station', 'mcp', 'gui', 'widget', 'agent_cli'), 0) = ?
         ORDER BY (o.state = 'held'), o.updated, o.ref LIMIT ?
     ]], ctx.mode == "tick" and now or now - held_interval, now, managed, wake_batch)
 end

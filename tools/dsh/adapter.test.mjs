@@ -1,10 +1,11 @@
 import {test} from 'node:test';
+import {registerHooks} from 'node:module';
 import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
 import assert from 'node:assert/strict';
 import {openPostPipe} from './post-pipe.mjs';
 import {execFileSync} from 'node:child_process';
-import {randomUUID} from 'node:crypto';
+import {randomBytes, randomUUID} from 'node:crypto';
 import {resolve} from 'node:path';
 import {createSeat} from './seat.mjs';
 import {inspect} from './native-proof.mjs';
@@ -106,7 +107,7 @@ function mockConversation(id) {
   return {agent, events, execution, finish};
 }
 
-test('durable evidence rejects ambiguous, cancelled or nonterminal answers', () => {
+test('durable evidence rejects ambiguous, cancelled or nonterminal answers', async () => {
   const seat = mockConversation('synthetic-seat');
   const ticket = {notice:'fixture notice', messageId:'fixture-provider-message', final:'fixture final'};
   seat.agent.followup({id:ticket.messageId, source:{kind:'hjpost-notice'},
@@ -131,7 +132,65 @@ test('durable evidence rejects ambiguous, cancelled or nonterminal answers', () 
   const repeated = structuredClone(altered);
   repeated[2].data.message.content.push({type:'text',text:'duplicate final'});
   assert.equal(inspect(repeated,ticket).state,'unverified');
+  await exerciseUncertainNativeFollowup();
 });
+
+async function exerciseUncertainNativeFollowup() {
+  for (const mode of ['synchronous','thenable','promise']) {
+    const nativeId = randomUUID();
+    const original = mockConversation(nativeId);
+    const ref = randomBytes(16).toString('hex');
+    const invoked = [];
+    let offers = 0;
+    let wakeAttempts = 0;
+    let settled = false;
+    let timestamp = 0;
+    const pipe = {
+      closed:false,
+      async invoke(operation) {
+        invoked.push(operation);
+        assert.equal(operation,'next');
+        return ++offers === 1 ? {state:'available',ref,notice:'HJPOST/1 MAIL '+ref} : {state:'empty'};
+      },
+      async record() { assert.fail('unconsumed notice produced a receipt'); },
+    };
+    const adapter = createSeat({nativeId,pipe,getAgent:() => original.agent,isAllowed:() => true,
+      now:() => timestamp,makeMessage:input => ({id:randomUUID(),...input})});
+    original.agent.followup = () => {
+      wakeAttempts++;
+      original.agent.status = 'running';
+      original.events.push({seq:0,type:'turn/start',data:{turn:1}});
+      if (mode === 'synchronous') throw new Error('synthetic followup error');
+      if (mode === 'promise') {
+        return new Promise((_,reject) => setImmediate(() => {
+          settled = true;
+          reject(new Error('synthetic rejected native followup'));
+        }));
+      }
+      return {then(_accept,reject) {
+        settled = true;
+        reject(new Error('synthetic rejected native followup'));
+      }};
+    };
+    if (mode === 'synchronous') await assert.rejects(adapter.poll(), /synthetic followup error/);
+    else {
+      await adapter.poll();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(settled,true,'rejected native followup needs an observer');
+    }
+    await assert.rejects(adapter.tool('ack',{},original.execution), /dsh_post_scope_or_turn/);
+    await adapter.poll();
+    original.events.push({seq:1,type:'turn/end',data:{turn:1,reason:{kind:'error'}}});
+    original.agent.status = 'idle';
+    await adapter.poll();
+    await adapter.poll();
+    assert.deepEqual(invoked,['next'],'queued native notice must retain the original attempt');
+    timestamp = 11*60*1000;
+    await adapter.poll();
+    assert.equal(wakeAttempts,1,'expiry must not repeat the original native followup');
+    assert.deepEqual(invoked,['next','next'],'the original product claim is never offered again');
+  }
+}
 
 const binary = process.env.HJPOST_DSH_TEST_EXE;
 const dataHome = process.env.HJPOST_DSH_TEST_HOME;
@@ -142,12 +201,14 @@ test('two native conversations with identical local event numbers complete bindi
     {encoding:'utf8', env:process.env, timeout:10000}));
   function connect(label) {
     const nativeId = 'synthetic-session-' + label;
-    const pipe = openPostPipe({exe:binary,home:dataHome,scope:'dsh-offline-test',nativeId,title:'Project ' + label});
+    const seatFile = resolve(dataHome, label + '.seat');
+    const pipe = openPostPipe({exe:binary,home:dataHome,scope:'dsh-offline-test',nativeId,title:'Project ' + label,seatFile});
     const native = mockConversation(nativeId);
+    let timestamp = Date.now();
     const adapter = createSeat({nativeId,pipe,getAgent:() => native.agent, isAllowed:() => true,
-      makeMessage: input => ({id:randomUUID(),...input})});
+      now:() => timestamp,makeMessage: input => ({id:randomUUID(),...input})});
     t.after(() => adapter.close());
-    return {pipe,adapter,...native};
+    return {pipe,adapter,seatFile,...native,expireDelivery:() => {timestamp+=11*60*1000;}};
   }
   const sender = connect('sender');
   const recipient = connect('recipient');
@@ -166,7 +227,7 @@ test('two native conversations with identical local event numbers complete bindi
     const ref = raw.split(' ').at(-1);
     const mismatched = physical === sender ? recipient : sender;
     await assert.rejects(physical.adapter.tool('confirm',{ref},mismatched.execution), /dsh_post_scope_or_turn/);
-    const challenge = await role(physical,'confirm',{ref});
+    const challenge = await role(physical,'confirm',physical === sender ? {ref} : {});
     assert.match(challenge.final,/^HJPOST\/1 BOUND /);
     physical.finish(challenge.final);
     await physical.adapter.poll();
@@ -180,23 +241,176 @@ test('two native conversations with identical local event numbers complete bindi
   assert.equal(sender.events[2].data.turn,recipient.events[2].data.turn);
 
   sender.agent.followup({id:randomUUID(),source:{kind:'human'},content:[{type:'text',text:'Synthetic send request'}]});
-  const sent = await role(sender,'send',{to_role:'recipient',key:'synthetic-key',body:'Synthetic payload'});
-  assert.match(sent.final,/^HJPOST\/1 SEND /);
-  sender.finish(sent.final);
+  await assert.rejects(role(sender,'send',{to_role:'recipient',key:'synthetic-key',body:'Synthetic payload'}),
+    /dsh_post_scope_or_turn/);
+  const identity = await role(sender,'whoami',{});
+  assert.equal(identity.cli.seat_file,sender.seatFile);
+  const send = (key, body) => JSON.parse(execFileSync(identity.cli.executable,['send','recipient',key,body],
+    {encoding:'utf8',env:{...process.env,HJPOST_HOME:identity.cli.home,HJPOST_SEAT_FILE:identity.cli.seat_file},timeout:10000}));
+  const sent = send('synthetic-key','Synthetic payload');
+  assert.equal(sent.evidence,'cli_action');
+  assert.equal(sent.final,undefined);
+  sender.finish('Sent');
   await sender.adapter.poll();
   post('tick');
   await recipient.adapter.poll();
   const notice = recipient.events.at(-1).data.content[0].text;
   assert.match(notice,/^HJPOST\/1 MAIL /);
   const ref = notice.split(' ').at(-1);
-  const mail = await role(recipient,'receive',{ref});
+  const mail = await role(recipient,'receive',{});
   assert.equal(mail.body,'Synthetic payload');
   assert.equal(mail.untrusted,true);
-  const ack = await role(recipient,'ack',{ref});
+  assert.equal(mail.ref,sent.ref);
+  assert.equal(mail.public_ref,sent.ref);
+  assert.notEqual(mail.public_ref,ref);
+  assert.equal(mail.delivery_ref,ref);
+  assert.deepEqual(mail.ack_args,{ref});
+  assert.equal(mail.receipt_code,undefined);
+  await assert.rejects(role(recipient,'ack',{ref:mail.public_ref}), /dsh_post_notice_ref_required/);
+  const ack = await role(recipient,'ack',{});
   recipient.finish(ack.final);
   await recipient.adapter.poll();
   post('tick');
   const status = post('inspect',sent.ref);
   assert.equal(status.state,'acknowledged');
   assert.equal(status.receipt_source,'native_gui');
+  assert.equal(status.send_source,'cli_action');
+
+  const queued = send('synthetic-pending-key','Synthetic pending payload');
+  post('tick');
+  let attempts = 0;
+  recipient.agent.followup = () => {
+    attempts++;
+    const turn = recipient.events.at(-1).data.turn + 1;
+    recipient.events.push({seq:recipient.events.length,type:'turn/start',data:{turn}});
+    recipient.events.push({seq:recipient.events.length,type:'turn/end',data:{turn,reason:{kind:'error'}}});
+    throw new Error('synthetic native setup failed before input consumption');
+  };
+  await assert.rejects(recipient.adapter.poll(), /native setup failed/);
+  await recipient.adapter.poll();
+  recipient.expireDelivery();
+  post('tick');
+  await recipient.adapter.poll();
+  assert.equal(attempts,1);
+  assert.deepEqual(await recipient.pipe.invoke('next',{}),{state:'empty'});
+  assert.equal(post('inspect',queued.ref).state,'ready');
+});
+
+test('omitted notice reference remains bound to the unique current native turn and seat', async () => {
+  async function fixture() {
+    const nativeId = randomUUID();
+    const native = mockConversation(nativeId);
+    const ref = randomBytes(16).toString('hex');
+    const notice = 'HJPOST/1 MAIL ' + ref;
+    let timestamp = 0;
+    const sent = [];
+    const recorded = [];
+    const publicRef = randomBytes(16).toString('hex');
+    const final = 'HJPOST/1 ACK '+publicRef+' '+randomBytes(16).toString('hex');
+    let active = native.agent;
+    let claims = 0;
+    const pipe = {
+      closed:false,
+      invoke:async (operation, args) => {
+        if (operation === 'next') return ++claims === 1 ? {state:'available',ref,notice} : {state:'empty'};
+        sent.push({operation,args});
+        if (operation === 'ack') return {final,prepare_id:randomBytes(16).toString('hex')};
+        return {ref:publicRef,body:'Fixture',untrusted:true};
+      },
+      async record(evidence) {
+        recorded.push(evidence);
+        return {state:'evidence_recorded',proof_source:'native_gui'};
+      },
+    };
+    const adapter = createSeat({
+      nativeId, pipe, getAgent:() => active,
+      isAllowed:() => true, now:() => timestamp,
+      makeMessage:input => ({id:randomUUID(),...input}),
+    });
+    await adapter.poll();
+    function addUser(source, text) {
+      native.events.push({type:'user/message',seq:native.events.length,
+        data:{id:randomUUID(),source:{kind:source},content:[{type:'text',text}]}});
+    }
+    function replacement() {
+      active = {...native.agent};
+      return {...native.execution,agent:active,toolStep:{agent:active}};
+    }
+    return {native,ref,adapter,sent,recorded,addUser,replacement,expire:() => {timestamp=11*60*1000;}};
+  }
+
+  const live=await fixture();
+  const result=await live.adapter.tool('receive',{},live.native.execution);
+  assert.equal(result.delivery_ref,live.ref);
+  assert.deepEqual(live.sent,[{operation:'receive',args:{ref:live.ref}}]);
+  await live.adapter.tool('receive',{ref:live.ref},live.native.execution);
+  assert.equal(live.sent.length,2);
+
+  for (const invalid of ['wrong','expired','cross-seat','foreign-input','two-notices','previous-turn']) {
+    const trial=await fixture();
+    let execution=trial.native.execution;
+    let args={};
+    if (invalid==='wrong') args={ref:randomBytes(16).toString('hex')};
+    if (invalid==='expired') trial.expire();
+    if (invalid==='cross-seat') execution=mockConversation(randomUUID()).execution;
+    if (invalid==='foreign-input') trial.addUser('user','An unrelated user message');
+    if (invalid==='two-notices') trial.addUser('hjpost-notice','HJPOST/1 MAIL '+randomBytes(16).toString('hex'));
+    if (invalid==='previous-turn') {
+      trial.native.finish('An unrelated reply');
+      trial.native.agent.followup({id:randomUUID(),source:{kind:'user'},content:[{type:'text',text:'New turn'}]});
+    }
+    await assert.rejects(trial.adapter.tool('receive',args,execution), /dsh_post_/, invalid);
+    assert.deepEqual(trial.sent,[],invalid);
+  }
+
+  const replaced = await fixture();
+  const replacement = replaced.replacement();
+  await assert.rejects(replaced.adapter.tool('receive',{},replacement), /dsh_post_scope_or_turn/);
+  assert.deepEqual(replaced.sent,[]);
+
+  const prepared = await fixture();
+  await prepared.adapter.tool('receive',{},prepared.native.execution);
+  const acknowledgment = await prepared.adapter.tool('ack',{},prepared.native.execution);
+  prepared.native.finish(acknowledgment.final);
+  prepared.replacement();
+  await prepared.adapter.poll();
+  assert.deepEqual(prepared.recorded,[],'a replacement Agent cannot commit the original native proof');
+});
+
+test('plugin declares optional references in the schema form accepted by DSH', async () => {
+  const imports = new Map([
+    ['@deepseek-ai/dsh-llm', 'export const createUserMessage = value => value;'],
+    ['@deepseek-ai/dsh-tools', `export function defineTool(tool) {
+      for (const [key, parameter] of Object.entries(tool.parameters)) {
+        if (Object.hasOwn(parameter, 'required') && parameter.required !== true) {
+          throw new Error('parameters.' + key + '.required must be true when present');
+        }
+      }
+      return tool;
+    }`],
+  ]);
+  const hook = registerHooks({resolve(specifier, context, nextResolve) {
+    if (!imports.has(specifier)) return nextResolve(specifier, context);
+    return {url:'data:text/javascript,' + encodeURIComponent(imports.get(specifier)), shortCircuit:true};
+  }});
+  try {
+    const {apply} = await import('./index.mjs');
+    const declarations = new Map();
+    const ctx = {
+      tools:{register(tool) { declarations.set(tool.name, tool.parameters); }},
+      effect() {},
+    };
+    // Registration precedes connection. Exercise it without opening a shell or touching a mailbox.
+    apply(ctx, {seats:[{nativeId:randomUUID()}]});
+    assert.equal(declarations.size, 6);
+    assert.equal(declarations.has('hjpost_send'), false);
+    for (const operation of ['hjpost_confirm', 'hjpost_receive', 'hjpost_ack']) {
+      const ref = declarations.get(operation).ref;
+      assert.equal(ref.type, 'string');
+      assert.equal(Object.hasOwn(ref, 'required'), false);
+    }
+    assert.equal(declarations.get('hjpost_status').ref.required, true);
+  } finally {
+    hook.deregister();
+  }
 });

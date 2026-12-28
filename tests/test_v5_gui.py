@@ -18,10 +18,10 @@ class GuiTests(V2Case):
         operator = ("--operator",) if thread else ()
         self.run_post(*operator, "init", self.workspace, "Project", "isolated", "--local-only", thread=thread)
 
-    def start_gui(self, suffix):
+    def start_gui(self, suffix, *extra):
         native = "fixture-native-" + suffix
         process = subprocess.Popen(
-            self.command("--operator", "gui", "antigravity-desktop", "Project " + suffix, "fixture-scope", native),
+            self.command("--operator", "gui", "antigravity-desktop", "Project " + suffix, "fixture-scope", native, *extra),
             cwd=self.base, env=self.child_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, encoding="utf-8",
         )
@@ -120,7 +120,7 @@ class GuiTests(V2Case):
         return receipt
 
     def test_entrypoints_and_operator_gates(self):
-        self.assertEqual(self.run_post("version")["version"], "0.5.0")
+        self.assertEqual(self.run_post("version")["version"], "0.5.1")
         help_text = "\n".join(self.run_post("help")["commands"])
         for name in ("gui <", "gui-app <", "gui-status"):
             self.assertIn(name, help_text)
@@ -144,9 +144,28 @@ class GuiTests(V2Case):
             self.assertEqual(result.stdout, "")
             self.assertEqual(json.loads(result.stderr)["error"], error)
 
+    def test_one_original_conversation_cannot_be_appointed_twice_by_switching_transport(self):
+        self.init_local()
+        _, _, _, finish = self.start_gui("owned")
+        path = self.base / "duplicate.seat"
+        result = self.run_post("--operator", "pair-cli", "antigravity-desktop", "Project owned",
+                               "fixture-scope", "fixture-native-owned", path, ok=False)
+        self.assertEqual(result["error"], "bridge_native_conflict")
+        self.assertFalse(path.exists())
+        finish()
+        self.run_post("--operator", "pair-cli", "antigravity-desktop", "Project owned",
+                      "fixture-scope", "fixture-native-owned", path)
+        late = subprocess.run(self.command("--operator", "gui", "antigravity-desktop", "Project owned",
+                                          "fixture-scope", "fixture-native-owned"), cwd=self.base,
+                              env=self.child_env(), capture_output=True, stdin=subprocess.DEVNULL, timeout=10)
+        self.assertNotEqual(late.returncode, 0)
+        self.assertEqual(json.loads(late.stderr)["error"], "bridge_native_conflict")
+
     def test_native_receipt_and_two_seat_delivery(self):
         self.init_local()
-        first, invoke1, request1, end1 = self.start_gui("first")
+        credential = self.base / "first.seat"
+        env = {"HJPOST_SEAT_FILE": str(credential)}
+        first, invoke1, request1, end1 = self.start_gui("first", credential)
         second, invoke2, request2, end2 = self.start_gui("second")
         self.assertNotEqual(first, second)
         invoke1("whoami", sender="fixture-native-second", error="gui_native_mismatch")
@@ -176,12 +195,17 @@ class GuiTests(V2Case):
         self.run_post("tick")
         self.assertEqual(invoke2("whoami")["role"], "recipient")
 
-        sent = invoke1("send", {"to_role": "recipient", "key": "fixture-unique", "body": "合成正文"})
+        invoke1("send", {"to_role": "recipient", "key": "fixture-unique", "body": "合成正文"},
+                error="gui_invalid_arguments")
+        self.assertEqual(self.run_post("whoami", env=env)["thread_id"], first)
+        self.run_post("next", env=env, ok=False)
+        self.run_post("confirm", binding["notice"].split()[-1], env=env, ok=False)
+        sent = self.run_post("send", "recipient", "fixture-unique", "合成正文", env=env)
+        self.assertNotIn("final", sent)
+        self.assertEqual(sent["evidence"], "cli_action")
         self.assertEqual(invoke1("status", {"ref": sent["ref"]})["state"], "authorizing")
-        request1("gui/record", self.receipt(sent, turn="fixture-send-turn"))
         self.run_post("tick")
-        later = invoke1("send", {"to_role": "recipient", "key": "fixture-later", "body": "合成第二封"})
-        request1("gui/record", self.receipt(later, turn="fixture-later-send-turn"))
+        later = self.run_post("send", "recipient", "fixture-later", "合成第二封", env=env)
         self.run_post("tick")
         with closing(sqlite3.connect(self.home / "post.sqlite3")) as database:
             head = database.execute("SELECT delivery_ref FROM mail WHERE ref = ?", (sent["ref"],)).fetchone()[0]
@@ -205,10 +229,12 @@ class GuiTests(V2Case):
         self.assertEqual(status["target_kind"], "gui")
         self.assertEqual(status["wake_source"], "gui_pull_queue")
         self.assertEqual(status["receipt_source"], "native_gui")
+        self.assertEqual(status["send_source"], "cli_action")
         self.assertEqual(invoke2("next")["ref"], tail)
         self.assertEqual(invoke2("next"), {"state": "empty"})
         self.assertEqual(self.calls(), [])
         end1()
+        self.run_post("send", "recipient", "stale", "合成", env=env, ok=False)
         end2()
         self.assertEqual(self.run_post("discover")["count"], 0)
 

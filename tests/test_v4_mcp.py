@@ -299,6 +299,7 @@ class McpTest(unittest.TestCase):
         self.assertEqual(replies[6]["error"]["code"], -32601)
         tools = replies["list"]["result"]["tools"]
         self.assertTrue(any(tool["name"] == "hjpost_commit" for tool in tools))
+        self.assertNotIn("hjpost_send", {tool["name"] for tool in tools})
         self.assertTrue(all(tool["inputSchema"]["additionalProperties"] is False for tool in tools))
         self.assertEqual(self.tool(replies, 4)["thread_id"], SEAT)
 
@@ -312,7 +313,7 @@ class McpTest(unittest.TestCase):
         self.assertEqual(self.tool(replies, 2)["thread_id"], SEAT)
         self.assertNotIn(3, replies)
 
-    def test_v3_07_same_connection_binding_send_and_ack(self):
+    def test_v3_07_same_connection_binding_and_ack_rejects_send(self):
         messages = binding_requests() + [
             call(5, "next"), call(6, "receive", ref=DELIVERY),
             call(7, "ack", ref=DELIVERY, receipt_code=RECEIPT),
@@ -323,14 +324,15 @@ class McpTest(unittest.TestCase):
             call(12, "status", ref=MAIL), call(13, "inbox"),
         ]
         state, replies = self.exchange(messages)
-        self.assertEqual(state["recorded"], ["BOUND", "ACK", "SEND"])
+        self.assertEqual(state["recorded"], ["BOUND", "ACK"])
         self.assertEqual(self.tool(replies, 2)["notice"], f"HJPOST/1 BIND {BIND}")
         self.assertEqual(self.tool(replies, 3)["final"], BOUND_FINAL)
         self.assertEqual(self.tool(replies, 4)["state"], "evidence_recorded")
         self.assertEqual(self.tool(replies, 5)["notice"], f"HJPOST/1 MAIL {DELIVERY}")
         self.assertEqual(self.tool(replies, 6)["body"], "合成正文")
         self.assertEqual(self.tool(replies, 7)["final"], ACK_FINAL)
-        self.assertEqual(self.tool(replies, 9)["final"], SEND_FINAL)
+        self.assertEqual(replies[9]["error"]["code"], -32602)
+        self.tool(replies, 10, error=True)
         self.tool(replies, 11, error=True)
         self.assertEqual(self.tool(replies, 12).get("wake_source"), "mcp_pull_queue")
         self.assertEqual(self.tool(replies, 13)["messages"][0].get("wake_source"), "mcp_pull_queue")
@@ -347,7 +349,8 @@ class McpTest(unittest.TestCase):
         ]
         state, replies = self.exchange(messages)
         self.assertEqual(state["recorded"], ["BOUND"])
-        for index in (2, 3, 6, 7, 9, 12):
+        self.assertEqual(replies[12]["error"]["code"], -32602)
+        for index in (2, 3, 6, 7, 9):
             self.tool(replies, index, error=True)
         self.assertEqual(self.tool(replies, 11)["body"], "合成正文")
         reconnect, replies = self.exchange([initialize(), rpc(None, "notifications/initialized"),

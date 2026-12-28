@@ -2,7 +2,7 @@ const size = 512;
 const runtimeSources = new Set(['runtime-context', 'ptc-mode', 'skill-catalog', 'time-context']);
 export const reference = /^[0-9a-f]{32}$/;
 export const noticePattern = /^HJPOST\/1 (BIND|MAIL) ([0-9a-f]{32})$/;
-export const finalPattern = /^HJPOST\/1 (BOUND|ACK|SEND) ([0-9a-f]{32}) ([0-9a-f]{32})$/;
+export const finalPattern = /^HJPOST\/1 (BOUND|ACK) ([0-9a-f]{32}) ([0-9a-f]{32})$/;
 
 function plainText(content) {
   if (!Array.isArray(content)) return undefined;

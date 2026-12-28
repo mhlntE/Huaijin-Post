@@ -146,7 +146,7 @@ button { font: inherit; } p { margin: 6px 0; overflow-wrap: anywhere; }
   });
   const resize = () => emit({method: 'ui/notifications/size-changed', params: {
     width: document.documentElement.clientWidth, height: document.body.scrollHeight + 20}});
-  request('ui/initialize', {appInfo: {name: 'Huaijin Post', version: '0.5.0'},
+  request('ui/initialize', {appInfo: {name: 'Huaijin Post', version: '0.5.1'},
     appCapabilities: {availableDisplayModes: ['inline']}, protocolVersion: '2026-01-26'}).then((result) => {
     const capabilities = result.hostCapabilities ?? {};
     if (!versions.has(result.protocolVersion) || !capabilities.serverTools) {

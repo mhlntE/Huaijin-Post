@@ -102,9 +102,6 @@ local operations = {
     end},
     inbox = {args = no_args, run = function() return S.inbox_status(Mail.inbox()) end},
     status = {args = ref_arg, run = function(_, args) return S.mail_status(Mail.status(C.ref(args.ref), false)) end},
-    send = {args = {to_role = true, key = true, body = true}, run = function(state, args)
-        return prepare(state, "SEND", nil, Mail.send, args.to_role, args.key, args.body)
-    end},
     receive = {args = ref_arg, run = function(state, args)
         local notice = current_notice(state, "MAIL", args.ref)
         local result = Mail.receive(args.ref)

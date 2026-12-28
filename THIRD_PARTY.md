@@ -10,6 +10,12 @@
 
 联网配置成功后，归档保存在源码根下的 `.local/v2/deps/archives/`。离线新建构建目录时，先备齐这三份归档，再传入 `-DHJPOST_OFFLINE=ON`。CMake 仍会逐项校验。将归档复制到另一份源码树的同一相对目录可离线重编。运行时从程序同级的 `lua/` 加载 Lua 脚本。
 
+## Cage Linux guest 的 musl 许可
+
+Linux x86-64 的 `hjpost-cage-guest` 静态链接 musl 1.2.4，来自 Ubuntu 24.04 的 [`musl-dev_1.2.4-2_amd64.deb`](https://archive.ubuntu.com/ubuntu/pool/universe/m/musl/musl-dev_1.2.4-2_amd64.deb)，SHA-256 `4b451ecb6a0f8469883058cf22a807f3bd9cc16d115cc08b7efc35fe8eb44db2`。
+
+完整版权和许可声明见 [musl-COPYRIGHT.txt](licenses/musl-COPYRIGHT.txt)，SHA-256 `f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af`。文件逐字节来自 [musl 1.2.4 官方源归档](https://musl.libc.org/releases/musl-1.2.4.tar.gz)，归档 SHA-256 `7a35eae33d5372a7c0da1188de798726f68825513b7ae3ebe97aaaa52114f039`。
+
 ## Lua 和 cJSON 的 MIT 许可
 
 Copyright © 1994–2026 Lua.org, PUC-Rio.

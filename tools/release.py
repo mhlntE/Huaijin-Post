@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,16 @@ ICON_DIGESTS = {
 }
 ICON_RESOURCE = "src/v2/hjpost.rc"
 ICON_RESOURCE_DECLARATION = b'1 ICON "hjpost.ico"\n'
+CAGE_SOURCE = "src/v2/cage.c"
+CAGE_LAUNCHER = "tools/cage/guest-launcher.sh"
+CAGE_GUEST = "tools/cage/hjpost-cage-guest"
+CAGE_GUEST_CHECKSUM = CAGE_GUEST + ".sha256"
+CAGE_SOURCE_SHA256 = "3d41ea2b5b30a17d0375325ef618b7e602a8b60134aeb81310d5c4f45701426b"
+CAGE_GUEST_SHA256 = "00381d0f848e2ee128abe1a09ff5a7878f77966610367bcac4d535b3f7d08032"
+MUSL_COPYRIGHT = "licenses/musl-COPYRIGHT.txt"
+MUSL_COPYRIGHT_SHA256 = "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af"
+ELF64_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
+ELF64_PROGRAM_HEADER = struct.Struct("<IIQQQQQQ")
 RUNTIME_LUA = {
     f"lua/{name}.lua"
     for name in (
@@ -36,8 +47,8 @@ RUNTIME_LUA = {
 V2_BUILD_RULES = "cmake/HuaijinDependencies.cmake"
 V2_NOTICES = "THIRD_PARTY.md"
 NATIVE_BUILD_FILES = {
-    V2_BUILD_RULES, V2_NOTICES, "CMakeLists.txt",
-    "src/v2/adapter.c", "src/v2/cage.c", "src/v2/main.c", "src/v2/platforms.c", "src/v2/session.c",
+    V2_BUILD_RULES, V2_NOTICES, MUSL_COPYRIGHT, "CMakeLists.txt",
+    "src/v2/adapter.c", CAGE_SOURCE, "src/v2/main.c", "src/v2/platforms.c", "src/v2/session.c",
     ICON_RESOURCE,
 } | RUNTIME_LUA | ICON_DIGESTS.keys()
 NATIVE_REGRESSION_FILES = {
@@ -46,6 +57,8 @@ NATIVE_REGRESSION_FILES = {
     "tests/test_v5_bridge.py", "tests/test_v5_cage_gui.py", "tests/test_v5_gui.py",
     "tests/test_v5_gui_app.py", "tests/test_v5_status.py",
 }
+ANTIGRAVITY_CLI_EXAMPLE = "tools/antigravity/antigravity-cli.config.example.json"
+ANTIGRAVITY_CLI_EXAMPLE_SHA256 = "1a934bc9ad4574ed0cc43441a258a632ca44affae0312645e82945dc207e062a"
 PLATFORM_BUNDLES = (
     (
         {
@@ -53,6 +66,7 @@ PLATFORM_BUNDLES = (
             "tools/antigravity/antigravity-desktop.config.example.json",
             "tools/antigravity/antigravity-desktop.integration.md",
             "tools/antigravity/antigravity-desktop.sidecar.example.json",
+            ANTIGRAVITY_CLI_EXAMPLE,
         },
         {"tests/test_v5_antigravity.py"},
     ),
@@ -60,10 +74,15 @@ PLATFORM_BUNDLES = (
         {
             "tools/dsh/index.mjs", "tools/dsh/native-proof.mjs", "tools/dsh/post-pipe.mjs",
             "tools/dsh/seat.mjs", "tools/dsh/package.json", "tools/dsh/README.md",
+            "tools/dsh/desktop-profile.patch.example.yml",
         },
         {"tools/dsh/adapter.test.mjs", "tests/test_v5_dsh.py"},
     ),
     ({"tools/grok/grok_cloud.py"}, {"tests/test_v5_grok.py"}),
+    (
+        {"tools/cage/README.md", "tools/cage/claude-cage.mcp.example.json", CAGE_LAUNCHER},
+        {"tests/test_v5_cage_launcher.py"},
+    ),
 )
 PLATFORM_RUNTIME_FILES = {name for runtime, _ in PLATFORM_BUNDLES for name in runtime}
 PLATFORM_FILES = {name for runtime, source_only in PLATFORM_BUNDLES for name in runtime | source_only}
@@ -76,7 +95,7 @@ DEPENDENCY_PIN = re.compile(
 )
 ROOT_FILES = SOURCE_REQUIRED | RUNTIME_FILES | RUNTIME_LUA | PLATFORM_FILES | ICON_DIGESTS.keys() | {
     ".gitattributes", ".gitignore", "BDD.md", "CMakeLists.txt", "LICENSE",
-    V2_BUILD_RULES, V2_NOTICES, ICON_RESOURCE, "tests/v2_fixture.py",
+    V2_BUILD_RULES, V2_NOTICES, ICON_RESOURCE, MUSL_COPYRIGHT, "tests/v2_fixture.py",
 }
 CODE_FILE = re.compile(r"(?:include/[A-Za-z0-9_-]+\.h|src/(?:v2/)?[A-Za-z0-9_-]+\.[ch]|tests/test_[A-Za-z0-9_-]+\.(?:c|py))")
 COMPONENT = re.compile(r"[A-Za-z0-9_.-]+")
@@ -125,7 +144,7 @@ RULES = (
         r"/(?:home|users|root|tmp|private|mnt|media|volumes|workspaces?|opt|var/(?:tmp|folders))/(?=[\w.]))"
     )),
     ("local-path", re.compile(
-        r"""(?i)\b(?:claude_config_dir|dsh_home|hjpost_dsh_patch)\b["']?[ \t]*[:=][ \t]*["']?"""
+        r"""(?i)\b(?:claude_config_dir|dsh_home|hjpost_dsh_patch|hjpost_seat_file|hjpost_cage_cli)\b["']?[ \t]*[:=][ \t]*["']?"""
         r"""(?:[a-z]:[\\/]|[\\/]{1,2})(?=[^\s"'<>])"""
     )),
     ("account-id", re.compile(
@@ -320,17 +339,79 @@ def scan_member(name, content):
     if name in ICON_DIGESTS:
         if sha256(content).hexdigest() != ICON_DIGESTS[name]:
             raise ReleaseError("asset-digest", name)
+    elif name == MUSL_COPYRIGHT:
+        # The exact approved upstream notice includes public contact addresses.
+        if sha256(content).hexdigest() != MUSL_COPYRIGHT_SHA256:
+            raise ReleaseError("musl-license-digest", name)
     elif name in RUNTIME_BINARIES:
         scan_binary(name, content)
+    elif name == CAGE_GUEST:
+        scan_cage_guest(content)
+    elif name == CAGE_GUEST_CHECKSUM:
+        if content != cage_guest_checksum():
+            raise ReleaseError("cage-guest-checksum", name)
     else:
         scan_text(name, content)
         if name == ICON_RESOURCE and content != ICON_RESOURCE_DECLARATION:
             raise ReleaseError("icon-resource", name)
+        if name == ANTIGRAVITY_CLI_EXAMPLE and sha256(content).hexdigest() != ANTIGRAVITY_CLI_EXAMPLE_SHA256:
+            raise ReleaseError("cli-example-digest", name)
+
+
+def cage_guest_checksum():
+    return f"{CAGE_GUEST_SHA256}  {Path(CAGE_GUEST).name}\n".encode("ascii")
+
+
+def require_static_linux_guest(content):
+    if len(content) < ELF64_HEADER.size:
+        raise ReleaseError("cage-guest-format", CAGE_GUEST)
+    (
+        ident, kind, machine, version, entry, program_offset, _, _, header_size,
+        program_size, program_count, _, _, _,
+    ) = ELF64_HEADER.unpack_from(content)
+    if (
+        ident[:7] != b"\x7fELF\x02\x01\x01" or ident[7] not in (0, 3)
+        or kind != 2 or machine != 62 or version != 1
+        or header_size != ELF64_HEADER.size or program_offset < header_size
+        or program_size != ELF64_PROGRAM_HEADER.size or not program_count
+        or program_offset + program_count * program_size > len(content)
+    ):
+        raise ReleaseError("cage-guest-format", CAGE_GUEST)
+    executable_entry = False
+    for number in range(program_count):
+        offset = program_offset + number * program_size
+        segment, flags, start, address, _, file_size, memory_size, _ = ELF64_PROGRAM_HEADER.unpack_from(content, offset)
+        if segment in (2, 3) or start + file_size > len(content):
+            raise ReleaseError("cage-guest-format", CAGE_GUEST)
+        if segment == 1:
+            if file_size > memory_size:
+                raise ReleaseError("cage-guest-format", CAGE_GUEST)
+            if flags & 1 and address <= entry < address + file_size:
+                executable_entry = True
+    if not executable_entry:
+        raise ReleaseError("cage-guest-format", CAGE_GUEST)
+
+
+def scan_cage_guest(content):
+    if sha256(content).hexdigest() != CAGE_GUEST_SHA256:
+        raise ReleaseError("cage-guest-digest", CAGE_GUEST)
+    require_static_linux_guest(content)
+    scan_binary(CAGE_GUEST, content)
+
+
+def cage_guest_files(root, files, guest_parts):
+    if guest_parts is None:
+        raise ReleaseError("cage-guest-required", "--cage-guest")
+    if sha256(files[CAGE_SOURCE]).hexdigest() != CAGE_SOURCE_SHA256:
+        raise ReleaseError("cage-source-digest", CAGE_SOURCE)
+    binary = read_file(root, guest_parts, CAGE_GUEST, MAX_SOURCE)
+    scan_cage_guest(binary)
+    return {CAGE_GUEST: binary, CAGE_GUEST_CHECKSUM: cage_guest_checksum()}
 
 
 def has_native_sources(names):
     return (
-        V2_BUILD_RULES in names or V2_NOTICES in names or bool(ICON_DIGESTS.keys() & names)
+        V2_BUILD_RULES in names or V2_NOTICES in names or MUSL_COPYRIGHT in names or bool(ICON_DIGESTS.keys() & names)
         or not PLATFORM_FILES.isdisjoint(names)
         or any(name.startswith(("src/v2/", "lua/")) for name in names)
     )
@@ -370,7 +451,7 @@ def collect_sources(root):
         value = read_file(root, name.split("/"), location, MAX_SOURCE)
         if name == MANIFEST and value != manifest:
             raise ReleaseError("changed-input", location)
-        if name not in ICON_DIGESTS:
+        if name not in ICON_DIGESTS and name != MUSL_COPYRIGHT:
             # Match the public repository's LF text attributes across checkouts.
             value = value.replace(b"\r\n", b"\n")
         scan_member(name, value)
@@ -467,7 +548,7 @@ def build_v2_runtime(root, files, scratch, offline):
             "CMake configure",
         )
         run_build(
-            [cmake, "--build", "build", "--target", "hjpost", "huaijin-post", "--parallel", "2"],
+            [cmake, "--build", "build", "--target", "hjpost", "huaijin-post", "--parallel", "1"],
             "CMake compile",
         )
         dependencies = run_build([ninja, "-C", "build", "-t", "deps"], "Ninja dependencies", capture=True)
@@ -535,17 +616,21 @@ def build_legacy_runtime(files, scratch):
     return {EXECUTABLE: binary}
 
 
-def build_runtime(root, files, offline):
+def build_runtime(root, files, offline, guest_parts):
     if not RUNTIME_FILES <= files.keys():
         raise ReleaseError("incomplete-manifest", "runtime files")
-    scratch = directory_path(root, [".local", "v5", "package"], "runtime build", create=True)
+    scratch = directory_path(root, [".local", "g6", "package"], "runtime build", create=True)
     if has_native_sources(files):
+        guest = cage_guest_files(root, files, guest_parts)
         binaries = build_v2_runtime(root, files, scratch, offline)
         runtime_files = (
-            RUNTIME_FILES | RUNTIME_LUA | {V2_NOTICES} | ICON_DIGESTS.keys()
+            RUNTIME_FILES | RUNTIME_LUA | {V2_NOTICES, MUSL_COPYRIGHT} | ICON_DIGESTS.keys()
             | PLATFORM_RUNTIME_FILES
         )
+        binaries.update(guest)
     else:
+        if guest_parts is not None:
+            raise ReleaseError("invalid-arguments", "--cage-guest")
         binaries = build_legacy_runtime(files, scratch)
         runtime_files = RUNTIME_FILES
     return {name: files[name] for name in runtime_files} | binaries
@@ -557,7 +642,7 @@ def zip_payload(files):
         for name, content in sorted(files.items()):
             member = ZipInfo(name, ZIP_EPOCH)
             member.create_system = 3
-            permission = 0o755 if name in RUNTIME_BINARIES else 0o644
+            permission = 0o755 if name in RUNTIME_BINARIES or name in {CAGE_GUEST, CAGE_LAUNCHER} else 0o644
             member.external_attr = (stat.S_IFREG | permission) << 16
             archive.writestr(member, content)
     return buffer.getvalue()
@@ -579,7 +664,7 @@ def verify_zip(archive_bytes, files, expected_digest):
             scan_member(name, content)
 
 
-def build_release(root, output_parts, runtime, offline=False):
+def build_release(root, output_parts, runtime, offline=False, guest_parts=None):
     output = directory_path(root, output_parts, "output directory", create=True)
     output_identity = output.lstat()
     package = "huaijin-post-runtime.zip" if runtime else "huaijin-post-source.zip"
@@ -605,7 +690,7 @@ def build_release(root, output_parts, runtime, offline=False):
         remove_publication()
         files = collect_sources(root)
         if runtime:
-            files = build_runtime(root, files, offline)
+            files = build_runtime(root, files, offline, guest_parts)
         content = zip_payload(files)
         digest = sha256(content).hexdigest()
         digest_bytes = f"{digest}  {package}\n".encode("ascii")
@@ -637,17 +722,24 @@ def main(argv=None):
     parser = Arguments(description=__doc__)
     parser.add_argument("--runtime", action="store_true", help="rebuild and bundle the native programs and runtime resources")
     parser.add_argument("--offline", action="store_true", help="build using only verified local dependency archives")
+    parser.add_argument("--cage-guest", metavar="PROJECT_PATH", help="approved Linux Cage guest file within the project")
     parser.add_argument("--output-dir", default="dist", help="project-relative output directory (default: dist)")
     try:
         args = parser.parse_args(argv)
-        if args.offline and not args.runtime:
+        if (args.offline or args.cage_guest is not None) and not args.runtime:
             raise ReleaseError("invalid-arguments", "command line")
         try:
             output_parts = split_path(args.output_dir)
         except ValueError:
             raise ReleaseError("unsafe-output", "output directory") from None
+        guest_parts = None
+        if args.cage_guest is not None:
+            try:
+                guest_parts = split_path(args.cage_guest)
+            except ValueError:
+                raise ReleaseError("unsafe-cage-guest", "--cage-guest") from None
         root = Path(__file__).resolve().parents[1]
-        package, digest = build_release(root, output_parts, args.runtime, args.offline)
+        package, digest = build_release(root, output_parts, args.runtime, args.offline, guest_parts)
     except ReleaseError as error:
         print(f"release blocked: {error}", file=sys.stderr)
         return 1

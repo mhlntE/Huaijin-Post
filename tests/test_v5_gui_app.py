@@ -124,12 +124,20 @@ class GuiApp(unittest.TestCase):
         return self.tool('commit', error=error, scope=scope,
                          challenge_id=proof['challenge_id'], final=proof['final'])
 
+    def cli(self, *args):
+        result = subprocess.run([self.exe, '--home', self.home, *args], cwd=self.work, timeout=15,
+                                capture_output=True, env=self.env | {'HJPOST_SEAT_FILE': str(self.seat_file)})
+        self.assertEqual(result.returncode, 0, result.stdout)
+        return json.loads(result.stdout)
+
     def exchange(self, sender, target, role, sequence):
-        letter = self.tool('send', scope=sender, to_role=role, key=f'app-test-{sequence}', body='合成正文')
-        self.commit(target['scope'], letter, error=True)
-        self.commit(sender, letter)
+        denied = self.tool('send', scope=sender, to_role=role, key=f'app-test-{sequence}',
+                           body='合成正文', error=True)
+        self.assertEqual(denied['error'], 'mcp_unknown_tool')
+        letter = self.cli('send', role, f'app-test-{sequence}', '合成正文')
+        self.assertEqual(letter['evidence'], 'cli_action')
         self.admin('tick')
-        waiting = self.tool('status', scope=sender, ref=letter['ref'])
+        waiting = self.cli('status', letter['ref'])
         self.assertEqual((waiting['wake'], waiting['wake_source']), ('accepted', 'widget_pull_queue'))
         self.assertNotIn('receipt_source', waiting)
         notification = self.claim(target)
@@ -139,12 +147,12 @@ class GuiApp(unittest.TestCase):
         received = self.tool('receive', scope=target['scope'], ref=delivery)
         self.assertEqual((received['ref'], received['body'], received['untrusted']), (letter['ref'], '合成正文', True))
         receipt = self.tool('ack', scope=target['scope'], ref=delivery, receipt_code=received['receipt_code'])
-        self.assertNotIn('receipt_source', self.tool('status', scope=sender, ref=letter['ref']))
+        self.assertNotIn('receipt_source', self.cli('status', letter['ref']))
         self.commit(sender, receipt, error=True)
         self.commit(target['scope'], receipt)
         self.commit(target['scope'], receipt, error=True)
         self.admin('tick')
-        final = self.tool('status', scope=sender, ref=letter['ref'])
+        final = self.cli('status', letter['ref'])
         self.assertEqual((final['state'], final['receipt_source']), ('acknowledged', 'widget_response'))
 
     def test_v5_01_official_apps_resource_has_no_implicit_seat(self):
@@ -152,6 +160,7 @@ class GuiApp(unittest.TestCase):
         self.assertEqual(initialized['protocolVersion'], '2025-11-25')
         self.assertIn('resources', initialized['capabilities'])
         tools = self.rpc('tools/list')['result']['tools']
+        self.assertNotIn('hjpost_gui_send', {item['name'] for item in tools})
         mounting = next(item for item in tools if item['name'] == 'hjpost_gui_mount')
         uri = mounting['_meta']['ui']['resourceUri']
         self.assertTrue(uri.startswith('ui://'))
@@ -195,8 +204,17 @@ class GuiApp(unittest.TestCase):
         self.admin('tick')
         self.assertTrue(self.tool('whoami', scope=prompt['scope'])['assigned'])
         self.assertTrue(self.tool('whoami', scope=west['scope'])['assigned'])
+        self.seat_file = self.work / 'sender.seat'
+        seat = self.admin('pair-cli', 'zcode-cli', 'Lab CLI', 'project', 'origin', self.seat_file)
+        self.admin('discover')
+        binding = self.admin('appoint', 'sender', 'LabCLI', seat['thread_id'], '0')
+        self.admin('tick')
+        self.assertEqual(self.cli('next')['ref'], binding['ref'])
+        self.cli('confirm', binding['ref'])
+        self.admin('tick')
         self.exchange(prompt['scope'], b | {'scope': west['scope']}, 'west', 1)
         self.exchange(west['scope'], a | {'scope': prompt['scope']}, 'east', 2)
+        self.admin('unpair-cli', seat['thread_id'], str(seat['generation']))
         self.close()
         self.admin('discover')
         self.assertFalse(any(item['present'] for item in self.admin('roster')['threads']))

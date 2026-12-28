@@ -33,13 +33,80 @@ class GuiStatusTests(V2Case):
         self.assertEqual(set(rows), GUI_PLATFORMS)
         self.assertFalse(self.home.exists())
         self.assertEqual(self.calls(), [])
-        self.assertEqual(rows["codex-desktop"]["evidence_level"], "historical_native")
+        self.assertEqual(rows["codex-desktop"]["evidence_level"], "native_receipt")
         for row in platforms:
             self.assertIs(row["v5_verified"], False, row)
             self.assertTrue(row["entrypoints"], row)
             self.assertTrue(row["limitation"], row)
             self.assertTrue(row["next_step"], row)
             self.assertNotIn("entry", row)
+
+    def test_v5_06_native_evidence_does_not_claim_live_or_full_verification(self):
+        rows = {row["platform"]: row for row in
+                self.run_post("--operator", "gui-status")["platforms"]}
+        self.assertEqual(
+            {name: row.get("native_evidence", {}).get("level") for name, row in rows.items()},
+            {
+                "codex-desktop": "native_receipt",
+                "antigravity-desktop": "mcp_receipt",
+                "dsh-desktop": "native_receipt",
+                "workbuddy": "not_verified",
+                "claude-desktop": "not_verified",
+                "zcode": "not_verified",
+                "grok-desktop": "not_verified",
+                "claude-cage": "mcp_receipt",
+            },
+            "native evidence levels must separate historical, partial, and unverified records",
+        )
+        codex = rows["codex-desktop"]
+        self.assertTrue(codex["cli_native_verified"])
+        self.assertEqual(codex["native_evidence"], {
+            "level": "native_receipt", "recorded_in": "G6", "bidirectional": True, "bound_sessions": 2,
+            "targeted_notices": 2, "target_turns": 2, "bystander_turns": 0, "native_receipts": 2,
+            "receipt_kind": "codex_turn", "sender_status_checks": 2, "archived_sessions": 2,
+        })
+
+        cage = rows["claude-cage"]["native_evidence"]
+        self.assertEqual(cage["recorded_in"], "G6")
+        self.assertIs(cage["bidirectional"], True)
+        self.assertEqual(cage["targeted_notices"], 2)
+        self.assertEqual(cage["target_turns"], 2)
+        self.assertEqual(cage["bystander_turns"], 0)
+        self.assertEqual(cage["receipt_kind"], "mcp_response")
+        self.assertEqual(cage["mcp_receipts"], 2)
+        self.assertEqual(cage["native_receipts"], 0)
+        self.assertIs(cage["independent_final_item_id_observed"], False)
+
+        antigravity = rows["antigravity-desktop"]["native_evidence"]
+        self.assertEqual(antigravity["recorded_in"], "G6")
+        self.assertIs(antigravity["bidirectional"], True)
+        self.assertEqual(antigravity["targeted_notices"], 2)
+        self.assertEqual(antigravity["native_wakes"], 2)
+        self.assertEqual(antigravity["mail_pickups"], 2)
+        self.assertEqual(antigravity["receipt_kind"], "mcp_response")
+        self.assertEqual(antigravity["mcp_receipts"], 2)
+        self.assertEqual(antigravity["native_receipts"], 0)
+        self.assertEqual(antigravity["bystander_reply_groups_added"], 0)
+        self.assertIs(antigravity["independent_final_item_id_observed"], False)
+        self.assertNotIn("target_turns", antigravity)
+        self.assertNotIn("bystander_turns", antigravity)
+
+        dsh = rows["dsh-desktop"]["native_evidence"]
+        self.assertEqual(dsh["recorded_in"], "G6")
+        self.assertEqual(dsh["bound_sessions"], 2)
+        self.assertEqual(dsh["native_wakes"], 1)
+        self.assertEqual(dsh["mail_pickups"], 1)
+        self.assertEqual(dsh["receipt_kind"], "native_gui")
+        self.assertEqual(dsh["native_receipts"], 1)
+        self.assertNotIn("bidirectional", dsh)
+
+        for row in rows.values():
+            self.assertEqual(row["live_session_status"], "not_checked")
+            self.assertIs(row["v5_verified"], False)
+            if row["native_evidence"]["level"] == "not_verified":
+                self.assertEqual(row["native_evidence"], {"level": "not_verified"})
+        self.assertFalse(self.home.exists())
+        self.assertEqual(self.calls(), [])
 
     def test_v5_06_shipped_adapters_report_their_own_scope(self):
         platforms = self.run_post("--operator", "gui-status")["platforms"]
@@ -51,6 +118,9 @@ class GuiStatusTests(V2Case):
         web = routes["dsh-desktop"]["dsh_web_plugin"]
         self.assertEqual(web["path"], "tools/dsh/index.mjs")
         self.assertEqual(web["scope"], "web_only")
+        desktop = routes["dsh-desktop"]["dsh_desktop_plugin"]
+        self.assertEqual(desktop["path"], "tools/dsh/desktop-profile.patch.example.yml")
+        self.assertEqual(desktop["scope"], "desktop_profile_allowlisted_sessions")
         cage = routes["claude-cage"]["shared_agent_workbench"]
         self.assertTrue(cage["command"].startswith("--operator gui-cage "))
         self.assertTrue(cage["command"].endswith(" --authorize"))
@@ -76,6 +146,13 @@ class GuiStatusTests(V2Case):
                 self.assertNotIn("gui_app", routes)
                 continue
             with self.subTest(platform=platform):
+                cli = routes["agent_cli"]
+                self.assertTrue(cli["command"].startswith("--operator pair-cli " + platform + " "))
+                self.assertEqual(cli["send"], "hjpost send <role> <idempotency-key> <body>")
+                self.assertEqual(row["outbound"], "hjpost send")
+                self.assertFalse(row["cli_native_verified"])
+                self.assertFalse(routes["mcp"]["can_send"])
+                self.assertFalse(routes["gui_app"]["can_send"])
                 widget = routes["gui_app"]
                 self.assertEqual(widget["scope"], "mounted_view_if_supported")
                 self.assertIn("ui/message", widget.get("requirements", ""))
@@ -103,6 +180,8 @@ class GuiStatusTests(V2Case):
         workbuddy, dsh = rows["workbuddy"], rows["dsh-desktop"]
         self.assertIs(workbuddy["installed"], True)
         self.assertEqual(workbuddy["discovery_source"], "override")
+        self.assertEqual(workbuddy["live_session_status"], "not_checked")
+        self.assertEqual(workbuddy["native_evidence"], {"level": "not_verified"})
         self.assertIs(dsh["installed"], False)
         self.assertEqual(dsh["discovery_source"], "invalid_override")
         self.assertNotEqual(workbuddy["next_step"], dsh["next_step"])

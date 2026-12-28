@@ -84,7 +84,13 @@ return function(args)
     elseif cmd == "paused" then
         hj.emit(hj.json({event = "ready"}))
         local deadline = hj.now() + 10000
-        while hj.terminal_read() ~= "go" do
+        while true do
+            local loaded, signal = pcall(require, "service")
+            if loaded then
+                C.need(signal == "fixture_go", "test_start_signal_invalid")
+                break
+            end
+            C.need(signal == "lua_module_missing", signal)
             C.need(hj.now() < deadline, "test_start_timeout")
             hj.sleep(10)
         end
@@ -170,7 +176,7 @@ class BridgeTests(V2Case):
     @contextmanager
     def paused(self, operation, endpoint):
         command = self.command("paused", json.dumps(endpoint), operation)
-        with subprocess.Popen(command, cwd=self.base, env=self.child_env(), stdin=subprocess.PIPE,
+        with subprocess.Popen(command, cwd=self.base, env=self.child_env(), stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8") as process:
             lines = Queue()
             reader = Thread(target=lambda: lines.put(process.stdout.readline()), daemon=True)
@@ -188,9 +194,12 @@ class BridgeTests(V2Case):
                     process.wait(timeout=5)
                 reader.join(timeout=5)
 
-    def start_paused(self, process):
-        process.stdin.write("go\n")
-        process.stdin.flush()
+    def release_paused(self):
+        # This isolated installation publishes the unused module as a barrier for all ready processes.
+        signal = self.exe.parent / "lua" / "service.lua"
+        staged = signal.with_suffix(".pending")
+        staged.write_text("return 'fixture_go'\n", encoding="utf-8")
+        staged.replace(signal)
 
     def outcome(self, process, timeout=15):
         stdout, stderr = process.communicate(timeout=timeout)
@@ -203,7 +212,7 @@ class BridgeTests(V2Case):
         station = self.endpoint()
         with self.paused("next", station) as process, closing(sqlite3.connect(self.home / "post.sqlite3")) as writer:
             writer.execute("BEGIN IMMEDIATE")
-            self.start_paused(process)
+            self.release_paused()
             try:
                 result = self.outcome(process, timeout=2)
             except subprocess.TimeoutExpired:
@@ -228,8 +237,7 @@ class BridgeTests(V2Case):
                     until, expiring["thread_id"])
             writer = stack.enter_context(closing(sqlite3.connect(self.home / "post.sqlite3")))
             writer.execute("BEGIN IMMEDIATE")
-            for process in (beat, *polls, old_beat, old_poll):
-                self.start_paused(process)
+            self.release_paused()
             time.sleep(5.8)
             writer.rollback()
             heartbeat = self.outcome(beat)
@@ -251,7 +259,7 @@ class BridgeTests(V2Case):
         notice = self.dispatch(station, "BIND", pending["ref"])
         with self.paused("next", station) as process, closing(sqlite3.connect(self.home / "post.sqlite3")) as writer:
             writer.execute("BEGIN IMMEDIATE")
-            self.start_paused(process)
+            self.release_paused()
             self.assertEqual(self.outcome(process, timeout=13), {"ok": False, "error": "database_busy"})
 
         self.assertEqual(self.worker("next", station).get("notice"), notice)

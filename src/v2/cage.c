@@ -11,6 +11,7 @@
 
 #define CAGE_HOST "hjpost-cage-v1.host"
 #define CAGE_GUEST "hjpost-cage-v1.guest"
+#define CAGE_CLI "hjpost-cage-v1.cli"
 #define CAGE_HOST_END "hjpost-cage-v1.host-closed"
 #define CAGE_GUEST_END "hjpost-cage-v1.guest-closed"
 #define CAGE_LINE_LIMIT (1024u * 1024u)
@@ -496,6 +497,7 @@ static int cage_emit(lua_State *L) {
 }
 
 static int cage_open(lua_State *L) {
+    const bool cli = lua_isboolean(L, 2) && lua_toboolean(L, 2);
     size_t length = 0;
     const char *path = lua_type(L, 1) == LUA_TSTRING ? lua_tolstring(L, 1, &length) : NULL;
     cage *state = lua_newuserdatauv(L, sizeof *state, 0);
@@ -505,7 +507,8 @@ static int cage_open(lua_State *L) {
     const char *error = new_directory(state, path, length);
     if (error) return cage_error(L, error);
     state->buffer = malloc(CAGE_LINE_LIMIT + 1u);
-    if (!state->buffer || !create_slot(state, CAGE_HOST, NULL, 0))
+    if (!state->buffer || !create_slot(state, CAGE_HOST, NULL, 0) ||
+        (cli && !create_slot(state, CAGE_CLI, NULL, 0)))
         return cage_error(L, "cage_transport_error");
     state->incoming = state->outgoing = 1;
     state->active = true;
@@ -795,6 +798,138 @@ static const char *run_guest(int directory, guest *state) {
     return NULL;
 }
 
+/* A CLI channel belongs to one trusted, isolated shared project. Each
+ * invocation is a short-lived process. Exclusive per-sequence slots prevent
+ * a stale client from overwriting, replaying or taking a previous response.
+ * Only empty sequencing markers remain after an acknowledged exchange. */
+static unsigned next_cli_slot(int directory) {
+    int fd = openat(directory, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return 0;
+    DIR *entries = fdopendir(fd);
+    if (!entries) { close(fd); return 0; }
+    unsigned latest = 0;
+    bool valid = true;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(entries);
+        if (!entry) { valid = errno == 0; break; }
+        const char *name = entry->d_name;
+        if (strncmp(name, "q-", 2)) continue;
+        unsigned number;
+        if (sscanf(name, "q-%8x", &number) != 1 || !number || number > CAGE_SEQ_LIMIT) {
+            valid = false;
+            break;
+        }
+        char done[24], lock[24];
+        frame_name(done, 'q', number, "done");
+        frame_name(lock, 'q', number, "lock");
+        if (!strcmp(name, done)) {
+            if (number > latest) latest = number;
+        } else if (strcmp(name, lock)) {
+            valid = false;
+            break;
+        }
+    }
+    if (closedir(entries) || !valid || latest >= CAGE_SEQ_LIMIT) return 0;
+    if (latest) {
+        char done[24];
+        frame_name(done, 'q', latest, "done");
+        if (guest_marker(directory, done) != FILE_READY) return 0;
+    }
+    return latest + 1;
+}
+
+static size_t cli_request(char *frame, int argc, char **argv) {
+    if (argc < 2 || argc > 5) return 0;
+    size_t used = 0;
+    const char start[] = "{\"argv\":[";
+    memcpy(frame, start, sizeof(start) - 1);
+    used = sizeof(start) - 1;
+    for (int i = 1; i < argc; ++i) {
+        size_t n = strlen(argv[i]);
+        const unsigned char *s = (const unsigned char *)argv[i];
+        if (!n || n > 8192 || !utf8_valid(s, n) || used + 6*n + 6 > CAGE_LINE_LIMIT) return 0;
+        if (i != 1) frame[used++] = ',';
+        frame[used++] = '"';
+        for (size_t j = 0; j < n; ++j) {
+            if (s[j] < 32) {
+                static const char hex[] = "0123456789abcdef";
+                memcpy(frame + used, "\\u00", 4);
+                used += 4;
+                frame[used++] = hex[s[j] >> 4];
+                frame[used++] = hex[s[j] & 15];
+            } else {
+                if (s[j] == '"' || s[j] == '\\') frame[used++] = '\\';
+                frame[used++] = (char)s[j];
+            }
+        }
+        frame[used++] = '"';
+    }
+    memcpy(frame + used, "]}\n", 3);
+    return used + 3;
+}
+
+static const char *cli_exchange(int directory, char *frame, size_t size, bool *accepted) {
+    if (guest_marker(directory, CAGE_HOST) != FILE_READY ||
+        guest_marker(directory, CAGE_CLI) != FILE_READY ||
+        guest_marker(directory, CAGE_HOST_END) != FILE_ABSENT ||
+        guest_marker(directory, CAGE_GUEST_END) != FILE_ABSENT) return "cage_channel_unavailable";
+    unsigned seq = next_cli_slot(directory);
+    if (!seq) return "cage_channel_unavailable";
+    char lock[24], data[24], ready[24], ack[24], done[24];
+    frame_name(lock, 'q', seq, "lock");
+    frame_name(done, 'q', seq, "done");
+    frame_name(data, 'g', seq, "data");
+    frame_name(ready, 'g', seq, "ready");
+    frame_name(ack, 'h', seq, "ack");
+    if (!make_entry(directory, lock, NULL, 0)) return "cage_cli_busy_or_interrupted";
+    if (seq == 1 && !make_entry(directory, CAGE_GUEST, NULL, 0)) return "cage_channel_unavailable";
+    if (!make_entry(directory, data, frame, size) || !make_entry(directory, ready, NULL, 0))
+        return "cage_transport_error";
+    uint64_t deadline = now_ms() + 30000;
+    for (;;) {
+        size_t count;
+        enum file_state status = read_host_frame(directory, seq, frame, &count);
+        if (status == FILE_READY) {
+            const char success[] = "{\"ok\":true";
+            const char error[] = "{\"ok\":false,";
+            *accepted = count > sizeof(success) &&
+                !memcmp(frame, success, sizeof(success)-1) &&
+                (frame[sizeof(success)-1] == ',' || frame[sizeof(success)-1] == '}');
+            if (!*accepted && (count <= sizeof(error) || memcmp(frame, error, sizeof(error)-1)))
+                return "cage_invalid_response";
+            if (!make_entry(directory, ack, NULL, 0) || !make_entry(directory, done, NULL, 0))
+                return "cage_outcome_unknown";
+            if (fwrite(frame, 1, count, stdout) != count || fflush(stdout)) return "cage_stdout_error";
+            return NULL;
+        }
+        if (status != FILE_ABSENT || now_ms() >= deadline) return "cage_outcome_unknown";
+        if (guest_marker(directory, CAGE_HOST_END) != FILE_ABSENT &&
+            guest_marker(directory, ready) != FILE_READY) {
+            char response[24];
+            frame_name(response, 'h', seq, "ready");
+            if (guest_marker(directory, response) != FILE_READY) return "cage_outcome_unknown";
+        }
+        (void)poll(NULL, 0, 20);
+    }
+}
+
+static int run_cli_client(const char *path, int argc, char **argv) {
+    int directory = secure_folder(path);
+    char *frame = malloc(CAGE_LINE_LIMIT + 1u);
+    size_t size = frame ? cli_request(frame, argc, argv) : 0;
+    bool accepted = false;
+    const char *error = directory < 0 ? "cage_invalid_directory" : !size ? "cage_invalid_arguments" :
+                        cli_exchange(directory, frame, size, &accepted);
+    free(frame);
+    if (directory >= 0) close(directory);
+    if (error) {
+        (void)printf("{\"ok\":false,\"error\":\"%s\"}\n", error);
+        return 1;
+    }
+    return accepted ? 0 : 1;
+}
+
 static int report_guest(const char *error) {
     if (!error) return 0;
     (void)fprintf(stderr, "%s\n", error);
@@ -802,10 +937,13 @@ static int report_guest(const char *error) {
 }
 
 int main(int argc, char **argv) {
+    const char *cli_channel = getenv("HJPOST_CAGE_CLI");
+    if (cli_channel) return run_cli_client(cli_channel, argc, argv);
     if (argc != 2) return report_guest("cage_invalid_arguments");
     int directory = secure_folder(argv[1]);
     if (directory < 0) return report_guest("cage_invalid_directory");
     if (guest_marker(directory, CAGE_HOST) != FILE_READY ||
+        guest_marker(directory, CAGE_CLI) != FILE_ABSENT ||
         guest_marker(directory, CAGE_HOST_END) != FILE_ABSENT ||
         !make_entry(directory, CAGE_GUEST, NULL, 0)) {
         close(directory);

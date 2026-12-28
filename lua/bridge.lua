@@ -79,11 +79,11 @@ local endpoint_query = [[
 ]]
 
 local function scoped_kind(kind)
-    return kind == "gui" or kind == "widget"
+    return kind == "gui" or kind == "widget" or kind == "agent_cli"
 end
 
 local function supported(platform, kind)
-    return (kind == "station" and station_platform[platform])
+    return ((kind == "agent_cli" or kind == "station") and station_platform[platform])
         or ((kind == "mcp" or scoped_kind(kind)) and mcp_platform[platform])
 end
 
@@ -199,20 +199,100 @@ function B.attach(platform, kind, title, model, native_id)
     end)
 end
 
-function B.attach_gui(platform, kind, title, scope, native_id)
+local function write_seat(ctx)
+    hj.write_seat(ctx.thread_id .. "\n" .. C.ref(ctx.epoch) .. "\n")
+end
+
+local function attach_scoped(platform, kind, title, scope, native_id, finish)
     C.need(scoped_kind(kind) and supported(platform, kind), "bridge_unsupported_platform")
     validate_title(title)
     scope = C.token(scope)
     C.need(scoped_id(native_id), "bridge_invalid_connection")
     local key = pack_pair(kind_prefix(kind), scope, native_id)
     return C.tx(function()
+        -- A live GUI may issue a linked send-only credential. Giving the
+        -- same conversation a second seat would let it hold two roles.
+        if kind == "agent_cli" or kind == "gui" then
+            local other = kind == "agent_cli" and "gui" or "agent_cli"
+            local other_key = pack_pair(kind_prefix(other), scope, native_id)
+            C.need(not C.one([[
+                SELECT 1 FROM bridge_endpoints e WHERE e.platform = ? AND e.native_id = ?
+                    AND (e.lease_until > ? OR EXISTS (
+                        SELECT 1 FROM registry_appointments a WHERE a.thread_id = e.thread_id
+                            AND a.state IN ('pending', 'active')))
+            ]], platform, other_key, hj.now()), "bridge_native_conflict")
+        end
         local row = C.one(endpoint_query .. " WHERE e.platform = ? AND e.native_id = ?", platform, key)
-        if not row then return create_worker(platform, kind, title, nil, key) end
-        check_metadata(row)
-        C.need(row.kind == kind and row.scope == scope and row.native_id == native_id, "bridge_origin_conflict")
-        C.need(kind == "gui", "bridge_native_conflict")
-        C.need(row.title == title, "bridge_endpoint_mismatch")
-        return reopen_worker(row)
+        local ctx
+        if row then
+            check_metadata(row)
+            C.need(row.kind == kind and row.scope == scope and row.native_id == native_id, "bridge_origin_conflict")
+            C.need(kind ~= "widget", "bridge_native_conflict")
+            C.need(row.title == title, "bridge_endpoint_mismatch")
+            ctx = reopen_worker(row)
+            if kind == "agent_cli" then
+                -- Requeue only unfinished work. Pending proof verification still
+                -- needs its original claim even after this credential is retired.
+                hj.sql([[
+                    UPDATE bridge_work SET claimed_lease = NULL
+                    WHERE thread_id = ? AND claimed_lease = ? AND (
+                        EXISTS (SELECT 1 FROM registry_appointments a WHERE a.ref = bridge_work.ref
+                            AND a.thread_id = ? AND a.state = 'pending' AND a.proof IS NULL)
+                        OR EXISTS (SELECT 1 FROM mail m WHERE m.delivery_ref = bridge_work.ref
+                            AND m.to_thread = ? AND m.state IN ('ready','read')))
+                ]], row.thread_id, row.lease_generation, row.thread_id, row.thread_id)
+            end
+        else
+            ctx = create_worker(platform, kind, title, nil, key)
+        end
+        if finish then return finish(ctx) end
+        return ctx
+    end)
+end
+
+function B.attach_gui(platform, kind, title, scope, native_id)
+    C.need(kind == "gui" or kind == "widget", "bridge_unsupported_platform")
+    return attach_scoped(platform, kind, title, scope, native_id, function(ctx)
+        if kind == "gui" and hj.write_seat then write_seat(ctx) end
+        return ctx
+    end)
+end
+
+-- Each operator-verified native conversation has its own revocable CLI seat.
+-- Pairing is independent of a GUI transport, its liveness, and the role grant.
+function B.pair_cli(platform, title, scope, native_id)
+    return attach_scoped(platform, "agent_cli", title, scope, native_id, function(ctx)
+        hj.sql("UPDATE bridge_endpoints SET lease_until = ? WHERE thread_id = ?", math.maxinteger, ctx.thread_id)
+        local generation = endpoint(ctx.thread_id).lease_generation
+        C.audit("cli_paired", nil, ctx.thread_id)
+        write_seat(ctx)
+        return {thread_id = ctx.thread_id, platform = platform, kind = ctx.kind, generation = generation}
+    end)
+end
+
+function B.open_cage_cli(title, scope, native_id)
+    return attach_scoped("claude-cage", "agent_cli", title, scope, native_id)
+end
+
+function B.close_cage_cli(ctx)
+    return C.tx(function()
+        local row = require_lease(ctx, hj.now())
+        C.need(row.platform == "claude-cage" and row.kind == "agent_cli", "cli_seat_unavailable")
+        return B.close(ctx)
+    end)
+end
+
+function B.unpair_cli(thread_id, generation)
+    C.uuid(thread_id)
+    generation = C.integer(generation, 1, math.maxinteger)
+    return C.tx(function()
+        local row = endpoint(thread_id)
+        C.need(row and row.kind == "agent_cli" and row.epoch and row.lease_generation == generation,
+            "cli_seat_unavailable")
+        C.need(B.close(row), "cli_seat_unavailable")
+        hj.sql("UPDATE registry_roster SET present = 0 WHERE thread_id = ?", thread_id)
+        C.audit("cli_unpaired", nil, thread_id)
+        return {thread_id = thread_id, generation = generation, state = "unpaired"}
     end)
 end
 
@@ -318,9 +398,9 @@ function B.info(thread_id)
     return { platform = row.platform, kind = row.kind, online = online(row, hj.now()) }
 end
 
-local function valid_outbox(row)
+local function valid_outbox(row, preview)
     if row.kind == "binding" then return R.valid_outbox(row) end
-    if row.kind == "mail" then return M.valid_outbox(row) end
+    if row.kind == "mail" then return M.valid_outbox(row, preview) end
     return false
 end
 
@@ -360,6 +440,57 @@ local pending_dispatch = [[
     WHERE w.thread_id = ? AND w.claimed_lease IS NULL AND w.discarded = 0 AND
 ]] .. linked_dispatch
 
+-- Read-only resolution and consumption must agree even when stale or
+-- collected notices precede the next live one. Limit each writer to a page.
+local page_size = 32
+local function dispatch_page(thread_id, after, preview)
+    local rows = hj.sql("SELECT o.*, w.serial " .. pending_dispatch ..
+        " AND w.serial > ? ORDER BY w.serial LIMIT ?", thread_id, after, page_size)
+    for _, row in ipairs(rows) do
+        if valid_outbox(row, preview) then return row end
+        if not preview then
+            hj.sql("UPDATE bridge_work SET discarded = 1 WHERE serial = ?", row.serial)
+        end
+    end
+    if #rows == page_size then return nil, rows[page_size].serial end
+end
+
+-- Resolve the exact FIFO head from trusted bindings. A route lookup is not
+-- a claim, a native wake, or a receipt. Only the paired CLI may consume it.
+local function resolve_cli_notice(platform, scope, ref)
+    C.token(scope)
+    C.ref(ref)
+    local expected = M.pending_notice(ref)
+    if not expected then
+        expected = C.one("SELECT * FROM outbox WHERE ref = ? AND kind = 'binding' AND state = 'accepted'", ref)
+        C.need(expected and R.valid_outbox(expected), "cli_notice_unavailable")
+    end
+    local row = endpoint(expected.target)
+    C.need(row and row.kind == "agent_cli" and row.platform == platform and row.scope == scope
+        and online(row, hj.now()), "cli_notice_unavailable")
+    local head, after = nil, 0
+    repeat
+        head, after = dispatch_page(row.thread_id, after, true)
+    until not after or hj.stopping()
+    C.need(head and head.ref == expected.ref and head.target == expected.target and head.role == expected.role
+        and head.generation == expected.generation and head.state == "accepted"
+        and head.kind == (expected.kind or "mail"), "cli_notice_unavailable")
+    return {ref = ref, kind = notice_for[head.kind], notice_ref = head.ref, platform = row.platform,
+        scope = row.scope, native_id = row.native_id, generation = head.generation, seat_generation = row.lease_generation}
+end
+
+function B.cli_notice(platform, scope, ref)
+    return C.snapshot(function() return resolve_cli_notice(platform, scope, ref) end)
+end
+
+-- Called within the same transaction that reserves the one-time submission.
+function B.recheck_cli_notice(route)
+    local current = resolve_cli_notice(route.platform, route.scope, route.ref)
+    return current.native_id == route.native_id and current.notice_ref == route.notice_ref
+        and current.kind == route.kind and current.generation == route.generation
+        and current.seat_generation == route.seat_generation
+end
+
 function B.next(ctx, defer_locked, expected_ref)
     if expected_ref ~= nil then C.ref(expected_ref) end
     -- Idle workers can observe the queue through WAL without competing for its writer lock.
@@ -369,20 +500,20 @@ function B.next(ctx, defer_locked, expected_ref)
     end)
     if not pending then return nil end
 
-    return poll_write(ctx, function()
+    local function claim_page()
         local worker = require_lease(ctx, hj.now())
-        local rows = hj.sql("SELECT o.*, w.serial " .. pending_dispatch .. " ORDER BY w.serial LIMIT 32", worker.thread_id)
-        for _, row in ipairs(rows) do
-            if valid_outbox(row) then
-                -- An exact claim still has to respect the first eligible FIFO item.
-                if expected_ref and row.ref ~= expected_ref then return nil end
-                hj.sql("UPDATE bridge_work SET claimed_lease = ? WHERE serial = ?",
-                    worker.lease_generation, row.serial)
-                return "HJPOST/1 " .. notice_for[row.kind] .. " " .. row.ref
-            end
-            hj.sql("UPDATE bridge_work SET discarded = 1 WHERE serial = ?", row.serial)
-        end
-    end, defer_locked and 1 or 2, defer_locked)
+        -- Recheck the head under each new writer lock. A seat rotation can
+        -- restore an older unfinished claim between two cleanup pages.
+        local row, more = dispatch_page(worker.thread_id, 0, false)
+        if more then return false end
+        if not row or (expected_ref and row.ref ~= expected_ref) then return nil end
+        hj.sql("UPDATE bridge_work SET claimed_lease = ? WHERE serial = ?", worker.lease_generation, row.serial)
+        return "HJPOST/1 " .. notice_for[row.kind] .. " " .. row.ref
+    end
+    repeat
+        local notice = poll_write(ctx, claim_page, defer_locked and 1 or 2, defer_locked)
+        if notice ~= false then return notice end
+    until hj.stopping()
 end
 
 local function decode_final(final)
@@ -464,6 +595,68 @@ local function claimed_notice(thread_id, notice, lease)
     return work and (not lease or work.claimed_lease == lease)
 end
 
+local cli_evidence_prefix = "@cli:"
+local gui_cli_commands = {send = true, whoami = true, inbox = true, status = true}
+local cli_notice = {confirm = "BIND", receive = "MAIL", ack = "MAIL",
+    pickup = "PICKUP", ["pickup-ack"] = "COLLECT"}
+
+function B.run_cli(seat, command, args, action)
+    local id, epoch = seat:match("^([0-9a-f%-]+)\n([0-9a-f]+)\n$")
+    C.need(C.is_uuid(id) and #epoch == 32, "cli_seat_unavailable")
+    local row = endpoint(id)
+    C.need(row and (row.kind == "agent_cli" or row.kind == "gui") and row.epoch == epoch
+        and online(row, hj.now()), "cli_seat_unavailable")
+    -- A linked GUI seat keeps native-only receipt and binding proofs.
+    C.need(row.kind ~= "gui" or gui_cli_commands[command], "cli_seat_command_denied")
+    local ctx = context(row, epoch)
+    if command == "next" then
+        local text
+        if args[2] and C.one([[SELECT 1 FROM bridge_work
+            WHERE ref = ? AND thread_id = ? AND claimed_lease IS NOT NULL]], C.ref(args[2]), id) then
+            text = C.tx(function()
+                local worker = require_lease(ctx, hj.now())
+                local prior = C.one([[
+                    SELECT o.* FROM bridge_work w JOIN outbox o ON o.ref = w.ref AND o.target = w.thread_id
+                    WHERE w.ref = ? AND w.thread_id = ? AND w.claimed_lease = ? AND
+                ]] .. linked_dispatch, args[2], id, worker.lease_generation)
+                if prior and valid_outbox(prior) then return "HJPOST/1 " .. notice_for[prior.kind] .. " " .. prior.ref end
+            end)
+        else
+            text = B.next(ctx, false, args[2])
+        end
+        if not text then return {state = "empty"} end
+        local verb, ref = decode_notice(text)
+        return {state = "available", notice = text, ref = ref, kind = verb}
+    end
+
+    local verb = cli_notice[command]
+    local notice = verb and ("HJPOST/1 " .. verb .. " " .. C.ref(args[2]))
+    -- The seat and its exact queue claim must still be valid inside the
+    -- business transaction. Commit the action and its evidence together.
+    local function authorized(fn)
+        local worker = require_lease(ctx, hj.now())
+        C.need(claimed_notice(id, notice, worker.lease_generation), "cli_notice_unclaimed")
+        local result = fn()
+        if type(result) == "table" and result.final then
+            local proof, now = decode_final(result.final), hj.now()
+            local event = proof and challenge_event(id, proof, notice, now)
+            C.need(event and not hj.stopping(), "bridge_challenge_unavailable")
+            hj.sql([[
+                INSERT INTO bridge_receipts(evidence_id, thread_id, issued_event, recorded_at)
+                VALUES (?, ?, ?, ?) ON CONFLICT(issued_event) DO NOTHING
+            ]], cli_evidence_prefix .. uuid(), id, event.id, now)
+            if proof.verb == "CLAIM" then result.nonce = proof.token end
+            result.final, result.evidence = nil, "cli_action"
+        end
+        return result
+    end
+    return C.with_caller(id, function()
+        if command == "whoami" then return C.snapshot(action) end
+        if command == "pickup" then return action(args[2], true) end
+        return action(table.unpack(args, 2))
+    end, authorized)
+end
+
 local function recheck_job(worker, ref, now)
     if worker.kind ~= "station" then return nil end
     local mail = C.one([[
@@ -539,7 +732,7 @@ end
 
 function B.record(ctx, final, notice)
     return record_challenge(ctx, final, notice, function(worker, event, now)
-        C.need(worker.kind ~= "gui", "bridge_native_evidence_required")
+        C.need(worker.kind ~= "gui" and worker.kind ~= "agent_cli", "bridge_native_evidence_required")
         hj.sql([[
             INSERT INTO bridge_receipts(evidence_id, thread_id, issued_event, recorded_at)
             VALUES (?, ?, ?, ?) ON CONFLICT(issued_event) DO NOTHING
@@ -593,6 +786,13 @@ function B.prove(thread_id, final, notice, issued_at)
             WHERE thread_id = ? AND issued_event = ? AND recorded_at >= ? AND recorded_at <= ?
         ]], thread_id, event.id, issued_at, now)
         if not receipt then return nil end
+        local cli_id = receipt.evidence_id:sub(#cli_evidence_prefix + 1)
+        if receipt.evidence_id:sub(1, #cli_evidence_prefix) == cli_evidence_prefix then
+            if not C.is_uuid(cli_id) or not (worker.kind == "agent_cli"
+                or (worker.kind == "gui" and proof.verb == "SEND")) then return nil end
+            return {turn_id = "local-agent_cli-" .. cli_id, item_id = "receipt-" .. cli_id, source = "agent_cli"}
+        end
+        if worker.kind == "agent_cli" then return nil end
         if worker.kind == "gui" then
             local turn, item = unpack_pair(receipt.evidence_id, gui_evidence_prefix, 256)
             if not native_evidence_part(turn) or not native_evidence_part(item) then return nil end

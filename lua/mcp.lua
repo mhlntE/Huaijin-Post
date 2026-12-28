@@ -151,10 +151,6 @@ local tools = {
             local notice = require_notice(state, "MAIL", args.ref)
             return prepare(state, "ACK", notice, function() return Mail.ack(args.ref, C.ref(args.receipt_code)) end)
         end),
-    hjpost_send = tool("Prepare a message to the named seat after the user authorizes sending.",
-        {to_role = 96, key = 96, body = 8192}, false, false, function(state, args)
-            return prepare(state, "SEND", nil, function() return Mail.send(args.to_role, args.key, args.body) end)
-        end),
     hjpost_pickup = tool("Prepare a claim using an inbox reference when a notice was missed.",
         {ref = 32}, false, false, function(state, args)
             C.ref(args.ref)
@@ -299,7 +295,7 @@ local function initialize(state, id, params)
     state.phase = "negotiated"
     emit(state, id, "result", {
         protocolVersion = version, capabilities = state.addon and {tools = {}, resources = {}} or {tools = {}},
-        serverInfo = {name = "hjpost", title = "Huaijin Post", version = "0.5.0"},
+        serverInfo = {name = "hjpost", title = "Huaijin Post", version = "0.5.1"},
         instructions = state.addon and state.addon.instructions or "This connection manages one explicitly appointed mailbox seat. Use hjpost_next "
             .. "to pull a notice. Preparation tools return a challenge; echo its final text using "
             .. "hjpost_commit to submit connection evidence. A new connection requires a new "

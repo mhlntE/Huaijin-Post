@@ -32,7 +32,13 @@ end
 local function pause()
     hj.emit(hj.json({event = "ready"}))
     local limit = real_now() + 10000
-    while hj.terminal_read() ~= "go" do
+    while true do
+        local loaded, signal = pcall(require, "service")
+        if loaded then
+            C.need(signal == "fixture_go", "test_start_signal_invalid")
+            break
+        end
+        C.need(signal == "lua_module_missing", signal)
         C.need(real_now() < limit, "test_start_timeout")
         hj.sleep(10)
     end
@@ -113,7 +119,7 @@ class ReadTests(V2Case):
 
     @contextmanager
     def paused_reader(self, *args):
-        with subprocess.Popen(self.command(*args), cwd=self.base, env=self.child_env(), stdin=subprocess.PIPE,
+        with subprocess.Popen(self.command(*args), cwd=self.base, env=self.child_env(), stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf-8') as process:
             lines = Queue()
             reader = Thread(target=lambda: lines.put(process.stdout.readline()), daemon=True)
@@ -131,9 +137,12 @@ class ReadTests(V2Case):
                     process.wait(timeout=5)
                 reader.join(timeout=5)
 
-    def serve_reader(self, process):
-        process.stdin.write('go\n')
-        process.stdin.flush()
+    def release_readers(self):
+        # This isolated installation publishes the unused module as a barrier for all ready readers.
+        signal = self.exe.parent / 'lua' / 'service.lua'
+        staged = signal.with_suffix('.pending')
+        staged.write_text("return 'fixture_go'\n", encoding='utf-8')
+        staged.replace(signal)
 
     def read_result(self, process, timeout=2):
         try:
@@ -156,8 +165,7 @@ class ReadTests(V2Case):
             writer = stack.enter_context(closing(sqlite3.connect(self.home / 'post.sqlite3')))
             writer.execute('BEGIN IMMEDIATE')
             writer.execute("UPDATE mail SET state = 'stale' WHERE ref = ?", (ref,))
-            for process in (status, inbox, proofs):
-                self.serve_reader(process)
+            self.release_readers()
             self.assertEqual(self.read_result(status)['state'], 'ready')
             rows = self.read_result(inbox)['messages']
             self.assertEqual({row['ref']: row['state'] for row in rows}, {ref: 'ready', acknowledged: 'acknowledged'})
@@ -169,7 +177,7 @@ class ReadTests(V2Case):
         with self.paused_reader('proofs', 'wait') as process, closing(sqlite3.connect(self.home / 'post.sqlite3')) as writer:
             writer.execute('BEGIN IMMEDIATE')
             writer.execute('UPDATE mail SET proof_expires = 1 WHERE ref = ?', (ref,))
-            self.serve_reader(process)
+            self.release_readers()
             found = self.read_result(process)['proofs']
             self.assertEqual([(proof['ref'], proof['kind']) for proof in found], [(ref, 'send')])
 
@@ -196,7 +204,7 @@ class ReadTests(V2Case):
             sqlite3.connect(self.home / 'post.sqlite3')
         ) as writer:
             writer.execute('BEGIN IMMEDIATE')
-            self.serve_reader(process)
+            self.release_readers()
             self.assertEqual(self.read_result(process, timeout=10), {'ok': False, 'error': 'database_busy'})
             self.assertEqual(self.db('SELECT state FROM mail WHERE ref = ?', ref), [('authorizing',)])
         self.assertEqual(self.run_post('status', 'read', ref, deadline)['state'], 'stale')

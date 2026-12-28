@@ -119,6 +119,7 @@ end
 local function summary(row)
     return {
         ref = row.ref, state = row.state, wake = row.wake, pickup_state = row.pickup_state,
+        send_source = row.send_turn and row.send_turn:match("^local%-agent_cli%-") and "cli_action" or nil,
         via = row.state == "acknowledged" and (row.pickup_state == "acknowledged" and "pickup" or "mail") or nil,
         from_role = row.from_role, from_identity = row.from_identity, from_generation = row.from_generation,
         to_role = row.to_role, to_identity = row.to_identity, to_generation = row.to_generation,
@@ -435,11 +436,11 @@ local function pickup_available(row)
     return row.state == "ready" or (row.state == "read" and not row.receipt_code)
 end
 
-function M.pickup(ref)
+function M.pickup(ref, recover_nonce)
     return with_pickup(ref, function(row, claim, now)
         if row.state == "ack_pending" then return pickup_denied(row, "ack_pending") end
         if claim and (claim.state == "pending" or pickup_owns(claim)) then
-            return {ref = row.ref, pickup_state = claim.state}
+            return {ref = row.ref, pickup_state = claim.state, nonce = recover_nonce and claim.nonce or nil}
         end
         if not pickup_available(row) then return pickup_denied(row, "mail_already_read") end
 
@@ -634,13 +635,32 @@ function M.commit(proof, evidence)
     end)
 end
 
-function M.valid_outbox(entry)
+-- A native wake resolver may see the destination, never the mail body,
+-- proof, receipt code or pickup nonce. Keep this read-only inside its snapshot.
+function M.pending_notice(ref)
+    local row = by_ref(C.ref(ref))
+    if not row or row.source_current ~= 1 or row.target_current ~= 1 or row.state ~= "ready"
+        or row.wake ~= "accepted" or pickup_owns(pickup_for(row)) then return nil end
+    return {ref = row.delivery_ref, target = row.to_thread, role = row.to_role, generation = row.to_generation}
+end
+
+function M.valid_outbox(entry, preview)
     if entry.kind ~= "mail" then return false end
     local row = by_delivery_ref(entry.ref)
     if not row then return false end
-    local claim
-    row, claim = refresh(row, hj.now())
-    return not pickup_owns(claim) and (row.state == "ready" or row.state == "read" or row.state == "ack_pending")
+    local state, owned
+    if preview then
+        -- Project the expiry rules into the read snapshot without expiring
+        -- credentials, cancelling claims or writing to the audit trail.
+        local claim = pickup_for(row)
+        local next_state, _, closed = transitions(row, claim, hj.now())
+        state, owned = next_state or row.state, not closed and pickup_owns(claim)
+    else
+        local claim
+        row, claim = refresh(row, hj.now())
+        state, owned = row.state, pickup_owns(claim)
+    end
+    return not owned and (state == "ready" or state == "read" or state == "ack_pending")
         and entry.target == row.to_thread and entry.role == row.to_role and entry.generation == row.to_generation
 end
 

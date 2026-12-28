@@ -97,7 +97,7 @@ class V2Case(unittest.TestCase):
 
     def child_env(self, thread=None, overrides=None):
         env = os.environ.copy()
-        for name in ("CODEX_THREAD_ID", "HJPOST_HOME", "HJPOST_CODEX"):
+        for name in ("CODEX_THREAD_ID", "HJPOST_HOME", "HJPOST_CODEX", "HJPOST_SEAT_FILE"):
             env.pop(name, None)
         env.update(HJPOST_FIXTURE_PYTHON=sys.executable,
                    HJPOST_FIXTURE_SCRIPT=str(Path(__file__).resolve()),
@@ -113,9 +113,9 @@ class V2Case(unittest.TestCase):
     def command(self, *args, executable=None):
         return [str(executable or self.exe), "--home", str(self.home), *map(str, args)]
 
-    def run_post(self, *args, thread=None, ok=True, env=None, executable=None):
+    def run_post(self, *args, thread=None, ok=True, env=None, executable=None, pass_fds=()):
         completed = subprocess.run(self.command(*args, executable=executable), cwd=self.base,
-                                   env=self.child_env(thread, env), capture_output=True,
+                                   env=self.child_env(thread, env), capture_output=True, pass_fds=pass_fds,
                                    encoding="utf-8", timeout=25)
         actual_success = completed.returncode == 0
         self.assertEqual(actual_success, ok, (args, completed.stdout, completed.stderr))

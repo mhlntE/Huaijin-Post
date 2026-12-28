@@ -1,5 +1,6 @@
 import {spawn as startProcess} from 'node:child_process';
-import {dirname, isAbsolute} from 'node:path';
+import {unlinkSync} from 'node:fs';
+import {dirname, isAbsolute, resolve as resolvePath} from 'node:path';
 import {TextDecoder} from 'node:util';
 
 const maximumRequest = 32768;
@@ -18,15 +19,18 @@ function processEnvironment() {
     /^(systemroot|windir|tmp|temp|systemdrive)$/i.test(name)));
 }
 
-export function openPostPipe({exe, home, scope, nativeId, title}, spawn = startProcess) {
+export function openPostPipe({exe, home, scope, nativeId, title, seatFile}, spawn = startProcess) {
   if (typeof exe !== 'string' || !isAbsolute(exe) || !/hjpost(?:\.exe)?$/i.test(exe)
       || typeof home !== 'string' || !isAbsolute(home)
+      || (seatFile !== undefined && (typeof seatFile !== 'string' || !isAbsolute(seatFile) || dirname(resolvePath(seatFile)) !== resolvePath(home)))
       || typeof scope !== 'string' || !scopePattern.test(scope)
       || typeof nativeId !== 'string' || !nativePattern.test(nativeId)
       || typeof title !== 'string' || !title || Buffer.byteLength(title) > 180
       || /[\u0000-\u001f\u007f]/u.test(title)) throw failure('configuration');
 
-  const child = spawn(exe, ['--home', home, '--operator', 'gui', 'dsh-desktop', title, scope, nativeId], {
+  const argv = ['--home', home, '--operator', 'gui', 'dsh-desktop', title, scope, nativeId];
+  if (seatFile) argv.push(seatFile);
+  const child = spawn(exe, argv, {
     cwd: dirname(exe), shell: false, windowsHide: true, env: processEnvironment(),
     stdio: ['pipe', 'pipe', 'ignore'],
   });
@@ -49,9 +53,17 @@ export function openPostPipe({exe, home, scope, nativeId, title}, spawn = startP
       pending.reject(error);
       pending = undefined;
     }
-    child.stdin.destroy();
-    child.stdout.destroy();
-    child.kill();
+    if (online && seatFile && error.message === 'dsh_post_closed') {
+      // Let hjpost revoke the live GUI lease before the child exits.
+      child.stdin.end();
+      const deadline = setTimeout(() => child.kill(), 3000);
+      deadline.unref();
+      child.once('exit', () => clearTimeout(deadline));
+    } else {
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.kill();
+    }
   }
 
   function onLine(bytes) {
@@ -105,7 +117,12 @@ export function openPostPipe({exe, home, scope, nativeId, title}, spawn = startP
   for (const resource of [child, child.stdin, child.stdout]) {
     resource.on('error', () => close(failure('io')));
   }
-  child.on('exit', () => close(failure('exit')));
+  child.on('exit', () => {
+    if (online && seatFile) {
+      try { unlinkSync(seatFile); } catch { /* Expired credentials cannot reopen a GUI lease. */ }
+    }
+    close(failure('exit'));
+  });
 
   async function call(method, params) {
     if (!object(params) || nativeField in params) throw failure('native_scope');
@@ -125,6 +142,7 @@ export function openPostPipe({exe, home, scope, nativeId, title}, spawn = startP
 
   return {
     ready, close,
+    cli:seatFile && Object.freeze({executable:exe, home, seat_file:seatFile}),
     get closed() { return closed; },
     invoke: (operation, args) => call('gui/invoke', {operation, args}),
     record: params => call('gui/record', params),

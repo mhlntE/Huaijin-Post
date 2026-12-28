@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "hjpost-cage": {
+      "type": "stdio",
+      "command": "/bin/sh",
+      "args": [
+        "${HJPOST_CAGE_PROJECT}/guest-launcher.sh",
+        "${HJPOST_CAGE_PROJECT}",
+        "${HJPOST_CAGE_CHANNEL}"
+      ]
+    }
+  }
+}

@@ -6,6 +6,7 @@ BDD.md
 cmake/HuaijinDependencies.cmake
 CMakeLists.txt
 include/huaijin_post.h
+licenses/musl-COPYRIGHT.txt
 lua/bridge.lua
 lua/cage_gui.lua
 lua/cli.lua
@@ -68,8 +69,10 @@ tests/test_v4_service_contention.py
 tests/test_v4_station.py
 tests/test_v4_writer.py
 tests/test_v5_antigravity.py
+tests/test_antigravity_standby.py
 tests/test_v5_bridge.py
 tests/test_v5_cage_gui.py
+tests/test_v5_cage_launcher.py
 tests/test_v5_dsh.py
 tests/test_v5_grok.py
 tests/test_v5_gui_app.py
@@ -81,9 +84,14 @@ tools/antigravity/antigravity-desktop-sidecar.ps1
 tools/antigravity/antigravity-desktop.config.example.json
 tools/antigravity/antigravity-desktop.integration.md
 tools/antigravity/antigravity-desktop.sidecar.example.json
+tools/antigravity/antigravity-cli.config.example.json
+tools/cage/claude-cage.mcp.example.json
+tools/cage/guest-launcher.sh
+tools/cage/README.md
 tools/codex_probe.py
 tools/codex_roster.py
 tools/dsh/adapter.test.mjs
+tools/dsh/desktop-profile.patch.example.yml
 tools/dsh/index.mjs
 tools/dsh/native-proof.mjs
 tools/dsh/package.json

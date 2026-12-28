@@ -38,22 +38,42 @@ V5_TEST_FILES = (
     "tests/test_v5_bridge.py", "tests/test_v5_cage_gui.py", "tests/test_v5_gui.py", "tests/test_v5_gui_app.py",
     "tests/test_v5_status.py",
 )
+ANTIGRAVITY_CLI_EXAMPLE = "tools/antigravity/antigravity-cli.config.example.json"
+CLI_EXAMPLE_FIXTURE = (
+    b'{"post_exe":"<ABSOLUTE_EXECUTABLE>","post_home":"<POST_HOME>","state_dir":"<STATE_DIR>",'
+    b'"project_id":"<PROJECT_ID>","seats":['
+    b'{"server":"<SERVER_A>","native_id":"<NATIVE_A>","thread_id":"<THREAD_A>",'
+    b'"role":"<ROLE_A>","identity":"<IDENTITY_A>"},'
+    b'{"server":"<SERVER_B>","native_id":"<NATIVE_B>","thread_id":"<THREAD_B>",'
+    b'"role":"<ROLE_B>","identity":"<IDENTITY_B>"}]}\n'
+)
 ANTIGRAVITY_RUNTIME = (
     "tools/antigravity/antigravity-desktop-sidecar.ps1",
     "tools/antigravity/antigravity-desktop.config.example.json",
     "tools/antigravity/antigravity-desktop.integration.md",
     "tools/antigravity/antigravity-desktop.sidecar.example.json",
+    ANTIGRAVITY_CLI_EXAMPLE,
 )
 ANTIGRAVITY_TEST = "tests/test_v5_antigravity.py"
 DSH_RUNTIME = (
     "tools/dsh/index.mjs", "tools/dsh/native-proof.mjs", "tools/dsh/post-pipe.mjs",
     "tools/dsh/seat.mjs", "tools/dsh/package.json", "tools/dsh/README.md",
+    "tools/dsh/desktop-profile.patch.example.yml",
 )
 GROK_RUNTIME = ("tools/grok/grok_cloud.py",)
+CAGE_RUNTIME = (
+    "tools/cage/README.md", "tools/cage/claude-cage.mcp.example.json", "tools/cage/guest-launcher.sh",
+)
+CAGE_MEMBER = "tools/cage/hjpost-cage-guest"
+CAGE_CHECKSUM = CAGE_MEMBER + ".sha256"
+CAGE_INPUT = ".local/g6/package/guest/hjpost-cage-guest-musl"
+MUSL_COPYRIGHT = "licenses/musl-COPYRIGHT.txt"
+MUSL_FIXTURE = b"Public license fixture. contact@" + b"fixture-maintainer.example.com\n"
 PLATFORM_BUNDLES = (
     (ANTIGRAVITY_RUNTIME, (ANTIGRAVITY_TEST,)),
     (DSH_RUNTIME, ("tools/dsh/adapter.test.mjs", "tests/test_v5_dsh.py")),
     (GROK_RUNTIME, ("tests/test_v5_grok.py",)),
+    (CAGE_RUNTIME, ("tests/test_v5_cage_launcher.py",)),
 )
 PLATFORM_RUNTIME = tuple(name for runtime, _ in PLATFORM_BUNDLES for name in runtime)
 PLATFORM_SOURCE_ONLY = tuple(name for _, source_only in PLATFORM_BUNDLES for name in source_only)
@@ -80,9 +100,23 @@ def tiny_icon():
     return {PNG: png, ICO: ico}
 
 
+def static_guest_fixture():
+    header_size, program_size = 64, 56
+    base = 0x400000
+    code = b"\x31\xff\xb8\x3c\x00\x00\x00\x0f\x05"
+    size = header_size + program_size + len(code)
+    ident = b"\x7fELF\x02\x01\x01\x00" + bytes(8)
+    header = struct.pack(
+        "<16sHHIQQQIHHHHHH", ident, 2, 62, 1, base + header_size + program_size,
+        header_size, 0, 0, header_size, program_size, 1, 0, 0, 0,
+    )
+    load = struct.pack("<IIQQQQQQ", 1, 5, 0, base, base, size, size, 4096)
+    return header + load + code
+
+
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
-        fixture_home = PROJECT / ".local" / "v5" / "package"
+        fixture_home = PROJECT / ".local" / "g6" / "package"
         fixture_home.mkdir(parents=True, exist_ok=True)
         self.tmp = tempfile.TemporaryDirectory(dir=fixture_home)
         self.addCleanup(self.tmp.cleanup)
@@ -123,7 +157,7 @@ class ReleaseTests(unittest.TestCase):
         self.manifest([
             *names, *RUNTIME_LUA, *STORAGE_TEST_FILES, *V5_TEST_FILES, *icons, RESOURCE,
             *PLATFORM_RUNTIME, *PLATFORM_SOURCE_ONLY,
-            DEPENDENCY_RULES, "CMakeLists.txt", "THIRD_PARTY.md",
+            DEPENDENCY_RULES, "CMakeLists.txt", "THIRD_PARTY.md", MUSL_COPYRIGHT,
             "src/v2/main.c", "src/v2/session.c", "src/v2/adapter.c", "src/v2/cage.c", "src/v2/platforms.c",
         ])
         for name in RUNTIME_LUA:
@@ -132,9 +166,11 @@ class ReleaseTests(unittest.TestCase):
             self.write(name, "# Synthetic regression source fixture.\n")
         for name in (*PLATFORM_RUNTIME, *PLATFORM_SOURCE_ONLY):
             self.write(name, "{}\n" if name.endswith(".json") else "\n")
+        self.write(ANTIGRAVITY_CLI_EXAMPLE, CLI_EXAMPLE_FIXTURE)
         self.write(DEPENDENCY_RULES, (PROJECT / DEPENDENCY_RULES).read_bytes())
         self.write("CMakeLists.txt", "# Synthetic build metadata.\n")
         self.write("THIRD_PARTY.md", "Public fixture notices.\n")
+        self.write(MUSL_COPYRIGHT, MUSL_FIXTURE)
         self.write("src/v2/main.c", "int main(void) { return 0; }\n")
         self.write("src/v2/session.c", "int fixture_session(void) { return 0; }\n")
         self.write("src/v2/adapter.c", "int fixture_adapter(void) { return 0; }\n")
@@ -150,9 +186,20 @@ class ReleaseTests(unittest.TestCase):
         self.write(RESOURCE, '1 ICON "hjpost.ico"\n')
         # Override only the approved digests in the isolated test checkout.
         pins = {name: hashlib.sha256(content).hexdigest() for name, content in icons.items()}
+        guest = static_guest_fixture()
+        self.write(CAGE_INPUT, guest)
+        guest_pin = hashlib.sha256(guest).hexdigest()
+        source_pin = hashlib.sha256((self.root / "src/v2/cage.c").read_bytes()).hexdigest()
+        license_pin = hashlib.sha256(MUSL_FIXTURE).hexdigest()
+        cli_pin = hashlib.sha256(CLI_EXAMPLE_FIXTURE).hexdigest()
         script = (self.root / "tools/release.py").read_text(encoding="utf-8")
         entry = '\nif __name__ == "__main__":'
-        self.write("tools/release.py", script.replace(entry, f"\nICON_DIGESTS = {pins!r}\n{entry}", 1))
+        fixture_pins = (
+            f"\nICON_DIGESTS = {pins!r}\nCAGE_GUEST_SHA256 = {guest_pin!r}\n"
+            f"CAGE_SOURCE_SHA256 = {source_pin!r}\nMUSL_COPYRIGHT_SHA256 = {license_pin!r}\n"
+            f"ANTIGRAVITY_CLI_EXAMPLE_SHA256 = {cli_pin!r}\n"
+        )
+        self.write("tools/release.py", script.replace(entry, fixture_pins + entry, 1))
 
     def release(self, *args):
         return subprocess.run(
@@ -160,6 +207,9 @@ class ReleaseTests(unittest.TestCase):
             cwd=self.sandbox, capture_output=True, text=True, encoding="utf-8",
             check=False, timeout=240,
         )
+
+    def native_runtime(self, guest_path=CAGE_INPUT):
+        return self.release("--runtime", "--offline", "--cage-guest", guest_path)
 
     def artifacts(self, name=SOURCE, output="dist"):
         archive = self.root / output / name
@@ -228,7 +278,8 @@ class ReleaseTests(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(payload)) as archive:
             self.assertEqual(archive.namelist(), sorted(files))
             for name, raw in files.items():
-                self.assertEqual(archive.read(name), raw if name in ICONS else raw.replace(b"\r\n", b"\n"))
+                expected = raw if name in (*ICONS, MUSL_COPYRIGHT) else raw.replace(b"\r\n", b"\n")
+                self.assertEqual(archive.read(name), expected)
 
     def test_v4_icon_source_includes_only_exact_pinned_images_and_resource(self):
         self.native_release_fixture()
@@ -283,12 +334,143 @@ class ReleaseTests(unittest.TestCase):
                     source = self.release()
                     self.assert_withheld(source)
                     self.assertIn("incomplete-manifest", source.stderr)
-                    bundle = self.release("--runtime", "--offline")
+                    bundle = self.native_runtime()
                     self.assert_withheld(bundle, RUNTIME)
                     self.assertIn("incomplete-manifest", bundle.stderr)
 
         self.write("tools/antigravity/other.json", "{}\n")
         self.manifest([*paths, "tools/antigravity/other.json"])
+        result = self.release()
+        self.assert_withheld(result)
+        self.assertIn("invalid-manifest", result.stderr)
+
+    def test_pkg01_cage_guest_and_checksum_are_runtime_only(self):
+        self.native_release_fixture()
+        self.write(CAGE_MEMBER, static_guest_fixture())
+        payload = self.assert_package(self.release())
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            self.assertTrue(set(CAGE_RUNTIME) <= set(archive.namelist()))
+            self.assertTrue({CAGE_MEMBER, CAGE_CHECKSUM}.isdisjoint(archive.namelist()))
+        manifest = self.root / "tools/public-files.txt"
+        paths = manifest.read_text(encoding="utf-8").splitlines()
+        self.manifest([*paths, CAGE_MEMBER])
+        result = self.release()
+        self.assert_withheld(result)
+        self.assertIn("invalid-manifest", result.stderr)
+
+    def test_g6_antigravity_cli_example_requires_approved_placeholders(self):
+        self.native_release_fixture()
+        payload = self.assert_package(self.release())
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            self.assertEqual(archive.read(ANTIGRAVITY_CLI_EXAMPLE), CLI_EXAMPLE_FIXTURE)
+
+        changed = CLI_EXAMPLE_FIXTURE.replace(b"<ABSOLUTE_EXECUTABLE>", b"unapproved-cmd")
+        self.write(ANTIGRAVITY_CLI_EXAMPLE, changed)
+        result = self.release()
+        self.assert_withheld(result)
+        self.assertIn(f"cli-example-digest at {ANTIGRAVITY_CLI_EXAMPLE}", result.stderr)
+
+        release = runpy.run_path(str(self.root / "tools" / "release.py"))
+        members = {ANTIGRAVITY_CLI_EXAMPLE: changed}
+        payload = release["zip_payload"](members)
+        with self.assertRaises(release["ReleaseError"]) as error:
+            release["verify_zip"](payload, members, hashlib.sha256(payload).hexdigest())
+        self.assertEqual(str(error.exception), f"cli-example-digest at {ANTIGRAVITY_CLI_EXAMPLE}")
+
+        secret = b"sk-" + b"f" * 41
+        self.write(ANTIGRAVITY_CLI_EXAMPLE, CLI_EXAMPLE_FIXTURE.replace(b"<ABSOLUTE_EXECUTABLE>", secret))
+        result = self.release()
+        self.assert_withheld(result)
+        self.assertIn(f"credential at {ANTIGRAVITY_CLI_EXAMPLE}", result.stderr)
+        self.assertNotIn(secret.decode("ascii"), result.stdout + result.stderr)
+
+        paths = (self.root / "tools/public-files.txt").read_text(encoding="utf-8").splitlines()
+        self.manifest([name for name in paths if name != ANTIGRAVITY_CLI_EXAMPLE])
+        result = self.native_runtime()
+        self.assert_withheld(result, RUNTIME)
+        self.assertIn(f"incomplete-manifest at {ANTIGRAVITY_CLI_EXAMPLE}", result.stderr)
+
+    def test_pkg03_cage_guest_requires_exact_checkout_and_approved_binary(self):
+        self.native_release_fixture()
+        result = self.release("--runtime", "--offline")
+        self.assert_withheld(result, RUNTIME)
+        self.assertIn("cage-guest-required", result.stderr)
+        result = self.native_runtime("../outside")
+        self.assert_withheld(result, RUNTIME)
+        self.assertIn("unsafe-cage-guest", result.stderr)
+        (self.root / CAGE_INPUT).unlink()
+        result = self.native_runtime()
+        self.assert_withheld(result, RUNTIME)
+        self.assertIn(f"unreadable-input at {CAGE_MEMBER}", result.stderr)
+        self.write(CAGE_INPUT, static_guest_fixture() + b"changed")
+        result = self.native_runtime()
+        self.assert_withheld(result, RUNTIME)
+        self.assertIn(f"cage-guest-digest at {CAGE_MEMBER}", result.stderr)
+        self.write(CAGE_INPUT, static_guest_fixture())
+        self.write("src/v2/cage.c", "/* Another checkout. */\n")
+        result = self.native_runtime()
+        self.assert_withheld(result, RUNTIME)
+        self.assertIn("cage-source-digest at src/v2/cage.c", result.stderr)
+
+    def test_pkg04_cage_guest_requires_static_x86_64_and_exact_sidecar(self):
+        self.native_release_fixture()
+        release = runpy.run_path(str(self.root / "tools" / "release.py"))
+        verify = release["verify_zip"]
+        guest = static_guest_fixture()
+        wrong_machine = bytearray(guest)
+        struct.pack_into("<H", wrong_machine, 18, 183)
+        interpreter = bytearray(guest)
+        struct.pack_into("<I", interpreter, 64, 3)
+        for member, content, category in (
+            (CAGE_MEMBER, bytes(wrong_machine), "cage-guest-format"),
+            (CAGE_MEMBER, bytes(interpreter), "cage-guest-format"),
+            (CAGE_CHECKSUM, b"bogus proof\n", "cage-guest-checksum"),
+        ):
+            with self.subTest(category=category, member=member):
+                manifest = {member: content}
+                archive = release["zip_payload"](manifest)
+                # Exercise the format gate independently of the pinned digest.
+                with patch.dict(verify.__globals__, CAGE_GUEST_SHA256=hashlib.sha256(content).hexdigest()):
+                    with self.assertRaises(release["ReleaseError"]) as raised:
+                        verify(archive, manifest, hashlib.sha256(archive).hexdigest())
+                self.assertEqual(str(raised.exception), f"{category} at {member}")
+
+        captured = guest + b"\x00sk-" + b"w" * 40
+        payload = release["zip_payload"]({CAGE_MEMBER: captured})
+        with patch.dict(verify.__globals__, CAGE_GUEST_SHA256=hashlib.sha256(captured).hexdigest()):
+            with self.assertRaises(release["ReleaseError"]) as raised:
+                verify(payload, {CAGE_MEMBER: captured}, hashlib.sha256(payload).hexdigest())
+        self.assertIn(f"credential at {CAGE_MEMBER}:byte ", str(raised.exception))
+
+    def test_pkg03_musl_copyright_is_only_approved_at_exact_path_and_bytes(self):
+        self.native_release_fixture()
+        payload = self.assert_package(self.release())
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            self.assertEqual(archive.read(MUSL_COPYRIGHT), MUSL_FIXTURE)
+
+        changed = MUSL_FIXTURE.replace(b"\n", b"\r\n")
+        self.write(MUSL_COPYRIGHT, changed)
+        result = self.release()
+        self.assert_withheld(result)
+        self.assertIn(f"musl-license-digest at {MUSL_COPYRIGHT}", result.stderr)
+        release = runpy.run_path(str(self.root / "tools" / "release.py"))
+        members = {MUSL_COPYRIGHT: changed}
+        payload = release["zip_payload"](members)
+        with self.assertRaises(release["ReleaseError"]) as raised:
+            release["verify_zip"](payload, members, hashlib.sha256(payload).hexdigest())
+        self.assertEqual(str(raised.exception), f"musl-license-digest at {MUSL_COPYRIGHT}")
+
+        self.write(MUSL_COPYRIGHT, MUSL_FIXTURE)
+        self.write("README.md", MUSL_FIXTURE)
+        result = self.release()
+        self.assert_withheld(result)
+        self.assertIn("account-id at README.md", result.stderr)
+
+        self.write("README.md", "Public source example.\n")
+        alias = "licenses/musl-COPYRIGHT-copy.txt"
+        self.write(alias, MUSL_FIXTURE)
+        paths = (self.root / "tools/public-files.txt").read_text(encoding="utf-8").splitlines()
+        self.manifest([*paths, alias])
         result = self.release()
         self.assert_withheld(result)
         self.assertIn("invalid-manifest", result.stderr)
@@ -339,6 +521,16 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("credential at lua/provider.lua:1", result.stderr)
         self.assertNotIn(opaque, result.stdout + result.stderr)
 
+    def test_cli_private_locations_never_enter_public_docs(self):
+        for field in ("HJPOST_SEAT_FILE", "HJPOST_CAGE_CLI"):
+            with self.subTest(field=field):
+                marker = "real-seat-" + "d" * 14
+                self.write("README.md", f"{field}=/{marker}/local.seat\\n")
+                result = self.release()
+                self.assert_withheld(result)
+                self.assertIn("local-path at README.md:1", result.stderr)
+                self.assertNotIn(marker, result.stderr)
+
     def test_pkg03_v2_source_syntax_keeps_sensitive_literals_blocked(self):
         self.native_release_fixture()
         number = "8" * 12
@@ -359,7 +551,7 @@ class ReleaseTests(unittest.TestCase):
         self.native_release_fixture()
         cache = ".local/v2/deps/archives/"
         self.write(cache + DEPENDENCY_ARCHIVES[0], b"wrong archive fixture")
-        result = self.release("--runtime", "--offline")
+        result = self.native_runtime()
         self.assert_withheld(result, RUNTIME)
         self.assertIn("dependency-digest", result.stderr)
         self.assertNotIn("wrong archive fixture", result.stdout + result.stderr)
@@ -370,14 +562,14 @@ class ReleaseTests(unittest.TestCase):
         names = manifest.read_text(encoding="utf-8").splitlines()
         for missing in (
             *V4_ENTRY_FILES, *V5_LUA, *STORAGE_TEST_FILES, *V5_TEST_FILES,
-            "lua/cli.lua", "lua/hosts.lua", "src/v2/session.c", *ICONS, RESOURCE,
+            "lua/cli.lua", "lua/hosts.lua", "src/v2/session.c", *ICONS, RESOURCE, MUSL_COPYRIGHT,
         ):
             with self.subTest(missing=missing):
                 self.manifest([name for name in names if name != missing])
                 result = self.release()
                 self.assert_withheld(result, SOURCE)
                 self.assertIn("incomplete-manifest", result.stderr)
-                result = self.release("--runtime", "--offline")
+                result = self.native_runtime()
                 self.assert_withheld(result, RUNTIME)
                 self.assertIn("incomplete-manifest", result.stderr)
 
@@ -412,20 +604,30 @@ class ReleaseTests(unittest.TestCase):
         stale = b"obsolete runtime fixture bytes"
         self.write("dist/obsolete/hjpost.exe", stale)
         self.write(".local/obsolete/hjpost", stale)
-        payload = self.assert_package(self.release("--runtime", "--offline"), RUNTIME)
+        other_guest = "scratch-inputs/hjpost-cage-guest.elf"
+        self.write(other_guest, static_guest_fixture())
+        payload = self.assert_package(self.native_runtime(other_guest), RUNTIME)
         v1_app = "huaijin-post.exe" if os.name == "nt" else "huaijin-post"
         native_app = "hjpost.exe" if os.name == "nt" else "hjpost"
         unpacked = self.sandbox / "合成运行 包"
         with zipfile.ZipFile(io.BytesIO(payload)) as archive:
             self.assertEqual(archive.namelist(), sorted(
                 ["README.md", "THIRD_PARTY.md", v1_app, native_app, *RUNTIME_LUA, *RUNTIME_TOOLS,
-                 *ICONS, *PLATFORM_RUNTIME]
+                 *ICONS, *PLATFORM_RUNTIME, CAGE_MEMBER, CAGE_CHECKSUM, MUSL_COPYRIGHT]
             ))
             self.assertTrue(set(PLATFORM_SOURCE_ONLY).isdisjoint(archive.namelist()))
+            self.assertEqual(archive.read(ANTIGRAVITY_CLI_EXAMPLE), CLI_EXAMPLE_FIXTURE)
             self.assertEqual({name: archive.read(name) for name in ICONS}, tiny_icon())
             for name in (*V4_LUA, *V5_LUA):
                 self.assertEqual(archive.read(name), (self.root / name).read_bytes())
             self.assertNotIn(stale, archive.read(native_app))
+            guest = archive.read(CAGE_MEMBER)
+            self.assertEqual(guest, static_guest_fixture())
+            self.assertEqual(archive.read(CAGE_CHECKSUM).decode("ascii"),
+                             f"{hashlib.sha256(guest).hexdigest()}  hjpost-cage-guest\n")
+            self.assertEqual(archive.read(MUSL_COPYRIGHT), MUSL_FIXTURE)
+            for name in (CAGE_MEMBER, "tools/cage/guest-launcher.sh"):
+                self.assertTrue((archive.getinfo(name).external_attr >> 16) & 0o111)
             archive.extractall(unpacked)
         app = unpacked / native_app
         app.chmod(0o755)
@@ -644,7 +846,7 @@ class ReleaseTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("gcc"), "GCC unavailable for runtime fixture")
     def test_pkg01_runtime_build_rejects_external_project_dependency(self):
         self.runtime_fixture()
-        self.write(".local/v5/package/private.h", '#define FIXTURE_TEXT "not on the public list"\n')
+        self.write(".local/g6/package/private.h", '#define FIXTURE_TEXT "not on the public list"\n')
         self.write("src/main.c", '#include <stdio.h>\n#include "../../private.h"\n'
                    'int main(void) { puts(FIXTURE_TEXT); }\n')
         result = self.release("--runtime")
@@ -722,17 +924,25 @@ class ReleaseTests(unittest.TestCase):
             self.write(cache + name, path.read_bytes())
         if not all(shutil.which(tool) for tool in ("cmake", "ninja")):
             self.skipTest("CMake or Ninja unavailable")
-        payload = self.assert_package(self.release("--runtime", "--offline"), RUNTIME)
+        guest = PROJECT / CAGE_INPUT
+        if not guest.is_file():
+            self.skipTest("Approved Cage guest unavailable")
+        self.write(CAGE_INPUT, guest.read_bytes())
+        payload = self.assert_package(self.native_runtime(), RUNTIME)
         executable = "huaijin-post.exe" if os.name == "nt" else "huaijin-post"
         v2_executable = "hjpost.exe" if os.name == "nt" else "hjpost"
         unpacked = self.sandbox / "运行 包"
         with zipfile.ZipFile(io.BytesIO(payload)) as archive:
             public_text = ["README.md", "THIRD_PARTY.md", *RUNTIME_TOOLS, *RUNTIME_LUA, *PLATFORM_RUNTIME]
-            self.assertEqual(archive.namelist(), sorted([*public_text, executable, v2_executable, *ICONS]))
+            self.assertEqual(archive.namelist(), sorted(
+                [*public_text, executable, v2_executable, *ICONS, CAGE_MEMBER, CAGE_CHECKSUM, MUSL_COPYRIGHT]
+            ))
             for member in public_text:
                 self.assertEqual(archive.read(member), files[member].replace(b"\r\n", b"\n"))
             for name in ICONS:
                 self.assertEqual(archive.read(name), files[name])
+            self.assertEqual(archive.read(CAGE_MEMBER), guest.read_bytes())
+            self.assertEqual(archive.read(MUSL_COPYRIGHT), files[MUSL_COPYRIGHT])
             archive.extractall(unpacked)
         app = unpacked / v2_executable
         app.chmod(0o755)
@@ -740,7 +950,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn(b"hjpost", result.stdout)
         result = subprocess.run([str(app), "--version"], cwd=self.sandbox, capture_output=True, check=True, timeout=10)
         version = json.loads(result.stdout)
-        self.assertEqual((version["version"], version["schema"]), ("0.5.0", 4))
+        self.assertEqual((version["version"], version["schema"]), ("0.5.1", 4))
         for tool in RUNTIME_TOOLS:
             result = subprocess.run(
                 [sys.executable, "-B", str(unpacked / tool), "--help"],

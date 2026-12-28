@@ -35,7 +35,7 @@ class DshAdapterTests(V2Case):
         result = subprocess.run([node, "--test", ROOT / "tools" / "dsh" / "adapter.test.mjs"],
                                 cwd=self.base, env=env, capture_output=True, encoding="utf-8", timeout=45)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertRegex(result.stdout, r"(?:ℹ |# )pass 4")
+        self.assertRegex(result.stdout, r"(?:ℹ |# )pass 6")
         self.assertRegex(result.stdout, r"(?:ℹ |# )skipped 0")
         self.assertEqual(self.calls(), [])
 

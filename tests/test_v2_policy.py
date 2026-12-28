@@ -47,15 +47,8 @@ class PolicyTests(unittest.TestCase):
     def init_database(self):
         shutil.copytree(EXE.parent / "lua", self.policy.parent, dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns("policy.lua"))
-        if os.name == "nt":
-            host = self.root / "synthetic-codex.cmd"
-            host.write_bytes(b"@echo off\r\nexit /b 1\r\n")
-        else:
-            host = self.root / "synthetic-codex"
-            host.write_bytes(b"#!/bin/sh\nexit 1\n")
-            host.chmod(0o700)
-        self.child_env["HJPOST_CODEX"] = str(host)
-        result = self.run_post("init", str(self.cwd), "Synthetic", "isolated", str(host))
+        self.child_env["HJPOST_CODEX"] = str(self.root / "absent-codex")
+        result = self.run_post("init", str(self.cwd), "Synthetic", "isolated", "--local-only")
         self.assertIs(result.get("ok"), True, result)
 
     def set_policy(self, text):

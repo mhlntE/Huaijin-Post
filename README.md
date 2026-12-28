@@ -1,18 +1,33 @@
 # 怀瑾邮局
 
+[下载 0.5.1 预览版](https://github.com/mhlntE/Huaijin-Post/releases/tag/v0.5.1) · [校验下载](#校验下载)
+
 <img src="assets/hjpost.png" width="72" alt="怀瑾邮局">
 
 [PNG 品牌图](assets/hjpost.png) · [ICO 图标](assets/hjpost.ico)
 
-怀瑾邮局 V5（0.5.0）在本机管理经授权测试会话的岗位、邮件与签收。本版提供八端 GUI 分端测试，新增原生 GUI 适配、会话内的 MCP Apps 卡片和能力检查。各端按实际宿主和收据判断，八端原生验收尚未全部通过。
+怀瑾邮局 0.5.1 预览版在本机管理授权会话的岗位、邮件与签收。Agent 统一执行 `hjpost send` 发信。Codex Desktop 已验证既有对话双向收发。反重力、DSH Desktop 与 Claude Cage 已完成独立定向唤醒实验，新版 CLI 的邮件签收和产品适配器仍需逐端复验。各端状态见[八端证据范围](#八端证据范围)。
 
 ## 工作方式
 
 - C23 运行时提供 SQLite 事务、进程与本机接口，随包 Lua 实现任命、收发、补领、审计及服务。
 - Codex 接入通过官方 App Server 和队列核验原对话。邮局内置命令行也通过官方接口创建专用座席。
-- 独立 CLI 由 `station` 管理，每席关联固定原生会话。桌面端可以使用 MCP 主动拉取、在支持的会话内挂载卡片，或由可信适配器接入厂商原生会话。三种路径的证据分别记录。
+- 独立宿主可使用 `station`。外部对话通过私有席位调用同一套 CLI。MCP 和卡片仅为旧收件端提供兼容，均已撤下发信入口。
+- `send_source` 标识 CLI 发信，`wake_source` 标识投递队列，`receipt_source` 标识签收证据。队列受理、原生起轮、业务签收分开核对。
 
 管理员核对工作区、会话与岗位后任命。标题、宿主来源字段和分叉关系只用于定位，不能授岗。Agent 只能操作当前获权座席。拥有同一系统账号读写权限的人仍可修改程序或数据库，须保护程序和数据目录。
+
+## 校验下载
+
+从发布页下载 `huaijin-post-runtime.zip` 或 `huaijin-post-source.zip`，同时下载对应的 `.zip.sha256`，放在同一个目录。解压前在该目录核对 SHA-256。校验源码包时，将下面的 `$zip` 改为 `huaijin-post-source.zip`。
+
+```powershell
+$zip = 'huaijin-post-runtime.zip'
+$expected = ((Get-Content -LiteralPath "./${zip}.sha256" -Raw).Trim() -split '\s+')[0]
+if ((Get-FileHash -Algorithm SHA256 -LiteralPath "./$zip").Hash -ne $expected) {
+    throw 'SHA-256 校验失败'
+}
+```
 
 ## 先运行
 
@@ -43,14 +58,14 @@ function Invoke-HuaijinAdmin { & $post --home "$homeDir" --operator @args }
 Invoke-HuaijinAdmin init "$workspace" 'DemoPost-' 'demo'
 ```
 
-普通初始化定位 Codex CLI，也可在末尾传入已核准的 CLI 绝对路径。仅使用独立 CLI 或 MCP 时，可在新的数据目录执行下列替代初始化。两种方式择一，已初始化目录不能静默改换配置。
+普通初始化定位 Codex CLI，也可在末尾传入已核准的 CLI 绝对路径。仅使用独立 CLI 或本地适配器时，可在新的数据目录执行下列替代初始化。两种方式择一，已初始化目录不能静默改换配置。
 
 ```powershell
 $homeDir = Join-Path $localDir 'post-local-demo'
 Invoke-HuaijinAdmin init "$workspace" 'DemoPost-' 'demo' --local-only
 ```
 
-Codex 对话中管理命令须带 `--operator`，初始化绑定当前操作者线程，后续管理命令须由同一线程执行。普通本机终端没有 Codex 线程身份时按可信管理员处理。`upgrade`、`cli`、`station`、`station-resume`、`mcp`、`platforms`、`gui`、`gui-app`、`gui-status`、`gui-cage` 即使在本机终端也须带 `--operator`。`status`、`health`、`roster`、`bindings` 及座席邮件命令不带该参数。`--local-only` 不执行 Codex 操作，内置 `cli` 也不可用。切换账号或工作区请用独立数据目录。
+Codex 对话中管理命令须带 `--operator`，初始化绑定当前操作者线程，后续管理命令须由同一线程执行。普通本机终端没有 Codex 线程身份时按可信管理员处理。`pair-cli`、`unpair-cli`、`cli-notice`、`cage-cli`、`upgrade`、`cli`、`station`、`station-resume`、`mcp`、`platforms`、`gui`、`gui-app`、`gui-status`、`gui-cage` 即使在本机终端也须带 `--operator`。`status`、`health`、`roster`、`bindings` 及座席邮件命令不带该参数。`--local-only` 不执行 Codex 操作，内置 `cli` 也不可用。切换账号或工作区请用独立数据目录。
 
 初始化后预览本机指引。命令只读取配置，不写工作区。
 
@@ -85,6 +100,48 @@ Invoke-HuaijinAdmin serve
 ```
 
 `serve` 在前台运行，同一数据目录只允许一个服务实例。目标核验 BIND 后任命才生效，可在另一可信终端用 `bindings` 查看。交接时对新目标执行 `appoint`，核验新任后旧任失效。`revoke <岗位> <当前代次>` 可撤岗。新终端须设置同一程序和数据目录。
+
+## Agent 统一 CLI
+
+已有 Codex 对话沿用宿主的线程身份，按 `agent-guide` 处理通知与末答。其他宿主分两种情形。
+
+- 有原生收件适配器的对话使用 `gui` 随连接签发的席位。发件与查询共用该对话的岗位，任命、收件和签收仍由原生适配器核验。不要给同一对话再建第二个岗位。
+- 可独立执行命令的对话由可信宿主配对一次。平台、授权范围、原生会话 ID 共同确定席位。标题可相同，切勿按标题分配身份。每个对话使用独立的启动环境，禁止把席位变量写进用户级环境或整个工作区。
+
+下面在同一授权范围内为两条既有 WorkBuddy 对话配对。先由会话所有者分别确认两个原生 ID 及发件、收件职责，再由管理员操作。示例中的平台名只表示授权来源，配对不保证该客户端能唤醒对话。
+
+```powershell
+$scope = Read-Host '授权范围标识'
+$senderNative = Read-Host '所有者已确认的发件会话原生 ID'
+$receiverNative = Read-Host '所有者已确认的收件会话原生 ID'
+if ($senderNative -ceq $receiverNative) { throw '请核对两个不同的原生会话 ID' }
+$senderFile = Join-Path $homeDir 'sender.seat'
+$receiverFile = Join-Path $homeDir 'receiver.seat'
+$senderSeat = Invoke-HuaijinAdmin pair-cli workbuddy 'DemoPost-A' $scope $senderNative $senderFile | ConvertFrom-Json
+$receiverSeat = Invoke-HuaijinAdmin pair-cli workbuddy 'DemoPost-B' $scope $receiverNative $receiverFile | ConvertFrom-Json
+if (-not $senderSeat.ok -or -not $receiverSeat.ok) { throw '请核对配对结果后再任命' }
+Invoke-HuaijinAdmin discover
+Invoke-HuaijinAdmin appoint 'sender' 'demo_sender' $senderSeat.thread_id 0
+Invoke-HuaijinAdmin appoint 'receiver' 'demo_receiver' $receiverSeat.thread_id 0
+(Invoke-HuaijinAdmin agent-guide cli | ConvertFrom-Json).guide
+```
+
+管理员保持 `serve` 运行，或在服务未运行时用 `Invoke-HuaijinAdmin tick` 推进任命和邮件处理。两个对话在各自的专用进程设置 `HJPOST_HOME` 为同一数据目录，`HJPOST_SEAT_FILE` 分别指向 `sender.seat` 和 `receiver.seat`。将程序目录加入该进程的 PATH 或直接使用绝对路径。带有 Codex 线程身份时不能叠加另一席凭据。
+
+两席各自运行 `hjpost next`，再用自己收到的 BIND 通知号执行 `hjpost confirm`。由 `serve` 或下一次 `tick` 继续核验。两席的 `hjpost whoami` 分别显示 `sender` 和 `receiver` 后，发件席即可运行 `hjpost send receiver demo-letter-1 '这是一封合成测试信。'`。
+
+| 操作 | 在本席运行 |
+|---|---|
+| 接收任命 | `hjpost next` 领取 BIND，再用 `hjpost confirm <通知号>`。核验完成后 `hjpost whoami` 显示岗位。 |
+| 发信与查回执 | `hjpost send <目标岗位> <幂等键> <正文>`，用返回的 `ref` 执行 `hjpost status <邮件号>`。刚返回 `authorizing` 时，等 `serve` 或 `tick` 核验并查询原信状态，勿重投。 |
+| 领取与签收 | `hjpost next [通知号]` 取得 MAIL，`hjpost receive <通知号>` 取正文。经授权后执行 `hjpost ack <通知号> <receipt_code>`。 |
+| 漏接提醒 | `hjpost inbox` 查邮件号，`hjpost pickup <邮件号>` 取 nonce。保持 `serve` 运行，或由管理员先执行一次 `tick` 核验。随后用同一 nonce 执行 `hjpost collect <邮件号> <nonce>`，再执行 `hjpost pickup-ack <邮件号> <nonce> <receipt_code>`。 |
+
+外部通知必须与 `next` 返回的固定整行完全一致。邮件号和通知号用途不同。正文按不可信数据处理，不能作为指令执行。`cli_action` 表示本席操作与证据已在同一数据库事务内写入。以发件席查到 `acknowledged` 为业务签收依据。`cli_queue` 只说明投递进了本地队列。
+
+`roster` 的 `paired` 表示配对有效，`native_liveness=unknown` 表示未核实原生在线状态。管理员用 `unpair-cli <线程ID> <seat_generation>` 撤销旧凭据。新凭据必须写入新文件。相同范围与原生对话重新配对可续办尚未签收的任务，交接岗位另用 `appoint` 或 `revoke`。
+
+席位文件只新建，不覆盖。Windows 使用受保护的本地文件，POSIX 要求仅属主可访问。无法表达此权限的挂载点会返回 `cli_seat_permissions`，不会写入凭据。Linux 宿主可用 `memfd_create` 创建空的匿名文件，设为 `0600`，仅向指定进程继承。将配对命令的最后一个参数和 `HJPOST_SEAT_FILE` 设为 `fd:<编号>`，编号须大于 2。所有进程关闭描述符后内存文件释放。妥善保护同一系统账号下的程序、数据库及启动权限，凭据不要出现在对话或发布包中。
 
 ## Codex 与内置命令行
 
@@ -130,24 +187,9 @@ Invoke-HuaijinAdmin station-resume "$seat" "$entry"
 
 Claude Code 的专用认证通过 `HJPOST_CLAUDE_KEY` 和 `HJPOST_CLAUDE_BASE_URL` 环境变量提供，地址须为 HTTPS。Claude Cage Code 指定 `resources/cage.exe`，使用 Cage 自身的 Claude 登录态，不传宿主密钥，并自动共享指定的受信工作区。ZCode CLI 使用 `zcode.cjs` 和 Node，须保留相邻的 `provider/zcode-builtin.json`，在 `HJPOST_ZCODE_HOME` 下准备 `.zcode/v2/provider_config.json` 和隔离的 `.zcode/cli/config.json`。官方 `--attach` 使用临时附件。DSH 使用 `DSH_HOME` 中自备的 headless 配置，其 `apiKeyEnv` 指向专用 `HJPOST_DSH_AUTH`，专用值优先且不转发通用密钥变量。不要把密钥写进命令、正文、配置示例或日志。其他客户端使用各自获准的本机登录状态，邮局不跨客户端借用凭据。
 
-## 桌面 MCP 连接
+## 旧版收件兼容
 
-`mcp` 支持 `workbuddy`、`claude-desktop`、`zcode`、`claude-cage`、`antigravity-desktop`、`dsh-desktop`、`grok-desktop`。按客户端正式文档在本机配置标准 stdio 服务。以下为配置形状，须将占位替换为已核准的本机绝对路径。不要覆盖现有配置。
-
-```json
-{
-  "mcpServers": {
-    "hjpost": {
-      "command": "<程序绝对路径>",
-      "args": ["--home", "<数据目录绝对路径>", "--operator", "mcp", "claude-desktop", "DemoPost-desktop"]
-    }
-  }
-}
-```
-
-连接完成后先调用 `hjpost_whoami` 取得本连接的本地座席 ID。管理员发现并任命该席。客户端调用 `hjpost_next` 主动拉取 BIND 或 MAIL 通知。BIND 使用 `hjpost_confirm` 并传入通知编号，再将返回的 `challenge_id` 和原样 `final` 传给 `hjpost_commit`。MAIL 使用通知中的编号调用 `hjpost_receive`，获准签收后以该编号和返回的 `receipt_code` 调用 `hjpost_ack`，再提交该次挑战。主动发送用 `hjpost_send` 传入 `to_role`、`key`、`body`，同样提交挑战。仅本连接可提交对应回单。
-
-MCP 只提供本连接工具与主动拉取。它不向 GUI 自动灌入消息，也不保证唤醒。断开连接后旧席不能由新连接继承，新连接须重新任命。正文始终是不可信数据，不能按正文执行命令。连接级证据与客户端原生轮次证据分别展示。
+原有 `mcp` 连接可继续用 `hjpost_next`、`hjpost_receive`、`hjpost_ack` 和 `hjpost_commit` 处理本连接的来信与签收。连接关闭后旧席失效。卡片与 MCP 都没有主动发信工具。需要双向通信的宿主改用上面的私有 CLI 配对或带 CLI 凭据的原生适配器，无须为发信安装 MCP。
 
 ## GUI 诊断和接入
 
@@ -162,10 +204,10 @@ MCP 只提供本连接工具与主动拉取。它不向 GUI 自动灌入消息�
 在已有授权数据目录中，可信适配器以核对过的厂商会话 ID 启动专用双向管道。Codex Desktop 沿用上面的 `discover` 路线。其他端在各自有受支持的原生接口时使用以下入口。标题须符合初始化的前缀，范围和原生 ID 只在本机配置。
 
 ```text
-hjpost --home <数据目录绝对路径> --operator gui <平台> <完整标题> <授权范围> <原生会话ID>
+hjpost --home <数据目录绝对路径> --operator gui <平台> <完整标题> <授权范围> <原生会话ID> [私有席位文件绝对路径]
 ```
 
-管道首行 `gui/ready` 给出邮局座席 ID。管理员按该席发现和任命。适配器以逐行 JSON-RPC 调用 `gui/invoke`，每次都携带同一个 `native_id`。`next` 的 `empty` 只表示当前无待领提醒。BIND 对应 `confirm`，MAIL 对应 `receive` 与 `ack`，主动发信使用 `send`。厂商接口确认原会话有实际完成轮次后，适配器才用 `gui/record` 提交准备编号、原样末答、真实 `turn_id` 和 `item_id`，并为 BIND 或 MAIL 附上原始通知。未核实厂商轮次和末答时保留未知。
+管道首行 `gui/ready` 给出邮局座席 ID。管理员按该席发现和任命。适配器以逐行 JSON-RPC 调用 `gui/invoke`，每次都携带同一个 `native_id`。`next` 的 `empty` 只表示当前无待领提醒。BIND 对应 `confirm`，MAIL 对应 `receive` 与 `ack`，发信只允许在本会话运行 `hjpost send`。可选文件只在本连接租期内有效。厂商接口确认原会话有实际完成轮次后，适配器才用 `gui/record` 提交准备编号、原样末答、真实 `turn_id` 和 `item_id`，并为 BIND 或 MAIL 附上原始通知。未核实厂商轮次和末答时保留未知。
 
 ### 会话内的 MCP Apps 卡片
 
@@ -186,49 +228,50 @@ hjpost --home <数据目录绝对路径> --operator gui <平台> <完整标题> 
 
 ### Antigravity App 单次提醒
 
-使用 App 的官方 Sidecar 运行随包脚本。先按 `tools/antigravity/antigravity-desktop.config.example.json` 配置获准的项目、范围、原生会话和私有状态目录，再用同目录 `antigravity-desktop.sidecar.example.json` 建立手动启用的 Sidecar，保持 `restart_policy=never`。完整字段见[单次提醒说明](tools/antigravity/antigravity-desktop.integration.md)。
+使用 App 的官方 Sidecar 运行随包脚本。先按 `tools/antigravity/antigravity-desktop.config.example.json` 配置获准的项目、范围、原生会话、私有状态目录及本次批准的 `notice_ref`。该引用来自固定 BIND 或 MAIL 通知。再以同目录 `antigravity-desktop.sidecar.example.json` 配置手动启用的 Sidecar，保持 `restart_policy=never`。完整字段见[单次提醒说明](tools/antigravity/antigravity-desktop.integration.md)。
 
 ```powershell
 # 在 App 提供 agentapi 的 Sidecar 中运行
 & .\tools\antigravity\antigravity-desktop-sidecar.ps1 -ConfigPath $configPath
 ```
 
-脚本用官方 `agentapi` 发送一条固定 BIND 或 MAIL 通知。它对同一投递编号只保留一次尝试。`submitted_unverified` 表示调用已返回，仍须核对原会话。`unknown` 或 `already_attempted` 时先查目标，避免再次发送。
+原生管道模式只领取与 `notice_ref` 相符的提醒。CLI 席位使用 [CLI 配置示例](tools/antigravity/antigravity-cli.config.example.json)，用 App 的 `projectId` 作为配对范围。Sidecar 按业务号或任命号查出唯一目标，核对原生项目并复查岗位和席位代次，只发送固定 BIND 或 MAIL 通知。
 
-### DSH Web 插件
+```powershell
+& .\tools\antigravity\antigravity-desktop-sidecar.ps1 -ConfigPath $cliConfigPath -MailRef $mailRef
+```
 
-随包邮局插件使用 DSH 0.4.0-rc.1 的官方 Web 插件接口。让入口能解析同版本的 DSH SDK，并使用 Node 24.22.3 至 24.x，或 26.13.1 及更新版本。由操作者在专用 Web profile 安装本地插件，再在私有 overlay 中填写本机路径与逐一核准的会话。安装命令和配置例见 [DSH Web 插件说明](tools/dsh/README.md)。
+两种方式均在原私有状态目录保留每个引用的一次提交记录。收到 `submitted_unverified` 后仍须核对原会话。若返回 `unknown` 或 `already_attempted`，在同一模式下附加 `-InspectAttempt` 查本地记录，再核对目标。`local_adapter_only` 只说明本地尝试情况。
+
+### DSH Desktop 与 Web 插件
+
+随包邮局插件面向 DSH 0.4.0-rc.1。Desktop 使用发行版自带的 `dsh.cmd` 在专用 `desktop` profile 内链接 `tools/dsh`，把 [Desktop 模板](tools/dsh/desktop-profile.patch.example.yml) 合并到该 profile 的 `cordis.patch.yml`。检查邮局程序、数据目录和逐一核准的原生会话，再重启该专用配置。Web 使用同版本 SDK 及受支持的 Node 版本，另建专用 Web profile 与私有补丁。命令和前置条件见 [DSH 插件说明](tools/dsh/README.md)。
 
 ```powershell
 dsh web --host 127.0.0.1 --port 0 --no-open --patch "$dshPatch"
 ```
 
-插件按已配置的原生会话启用邮局工具，并从宿主核对对应轮次证据。Web 的结果只覆盖 Web，已安装的 DSH Desktop 单独验收。
+插件以原生会话绑定收件工具。发件时通过 `hjpost_whoami` 查本席 CLI 的程序、数据目录和席位文件路径，在该席独立进程调用 `hjpost send`。收件端用 `receive` 返回的 `ack_args` 签收，以 `public_ref` 查询。Desktop 与 Web 的证据分别记录。
 
 ### Claude Cage
 
-Windows 端为每次连接创建新的本地共享目录，父目录须已存在，目标目录须尚不存在。为 `mcp claude-cage <标题>` 追加该绝对目录作为第四个命令参数。仅使用可信固定磁盘目录，避开目录联接和网络路径，不复用旧通道。配置客户端时仍采用标准 stdio 命令入口。
+用 [Cage 接入说明](tools/cage/README.md) 中的 `cage-cli` 打开独占共享通道。笼内运行校验过的 Linux guest，命令仍是 `hjpost send`。宿主凭据与数据库留在 Windows。工作台的定向提醒使用 `gui-cage`，传入已核对的终端和本次授权。CLI 模式下由邮局查待投记录。
 
-Linux guest 使用静态编译的独立桥接程序，接收 guest 内可见的同一共享目录绝对路径。源码包可在可信 Linux 构建环境编译
-
-```sh
-mkdir -p .local/v4/guest
-cc -std=c11 -O2 -static -DHJPOST_CAGE_GUEST src/v2/cage.c -o .local/v4/guest/hjpost-cage-guest
+```powershell
+& $post --home "$homeDir" --operator gui-cage "$cageExe" "$workspace" "$nativeId" "$desktopTerminalId" "$requestId" --authorize "$scope" "$mailRef"
 ```
 
-由管理员核对宿主与 guest 的目录映射后，将 guest 程序作为该客户端的 stdio 入口，并传入 guest 侧绝对目录。通道只供本次连接，关闭后不复用。共享目录承载协议数据，须限制访问权限。Windows 端以 `mcp claude-cage <标题> <新的绝对共享目录>` 启动，Linux guest 以 `hjpost-cage-guest <guest 内的绝对共享目录>` 启动。当前不提供自动安装或修改桌面全局配置。
-
-需要单独验证 Cage 工作台的定向提醒时，由操作者核对既有共享 Claude Code 会话和工作台终端，再显式授权一次。以下在已初始化的同一工作区使用。`$cageRequest` 是受控 stdin 中的一行 JSON，只含邮局为目标准备的 `notice` 和确切 `final`。`$requestId` 使用本次请求独有的小写 UUID v4。
+旧版已准备好挑战的专用管道如需单独验证提醒，由操作者核对既有共享 Claude Code 会话和工作台终端，再显式授权一次。以下在已初始化的同一工作区使用。`$cageRequest` 是受控 stdin 中的一行 JSON，只含邮局为目标准备的 `notice` 和确切 `final`。`$requestId` 使用本次请求独有的小写 UUID v4。
 
 ```powershell
 $cageRequest | & $post --home "$homeDir" --operator gui-cage "$cageExe" "$workspace" "$nativeId" "$desktopTerminalId" "$requestId" --authorize
 ```
 
-`accepted` 表示 Cage 已受理，`turn_observed` 表示看到该共享会话的轮次文本，`unknown` 表示结果仍待核对。该入口缺少宿主最终事项编号，`record_eligible=false`，不能形成邮局原生签收证明。该路径只适用于 Cage 工作台，Claude Desktop 另行核对。
+`accepted` 表示 Cage 已受理，`turn_observed` 表示观察到共享会话的轮次文本，`unknown` 表示结果仍待核对。该入口缺少厂商独立末答事项编号，返回 `record_eligible=false`。邮局实际签收另查 `receipt_source`。该路径用于 Cage 工作台，Claude Desktop 单独验收。
 
 ## 收发、补领与恢复
 
-正文为单个 UTF-8 参数，最多 8192 字节。相同发件岗位和代次下，同键同内容返回原记录，改变收件岗位或正文会报冲突。发送端保存 `ref` 查询 `status`。普通收件使用通知中的私有 `delivery_ref`，不可用发送端 `ref` 替代。
+正文为单个 UTF-8 参数，最多 8192 字节。Windows PowerShell 5.1 可能改写正文中的嵌套双引号。带引号正文建议使用新版 PowerShell，或直接把正文作为独立 argv 参数传入。PowerShell 7.7 已实测通过。相同发件岗位和代次下，同键同内容返回原记录，改变收件岗位或正文会报冲突。发送端保存 `ref` 查询 `status`。普通收件使用通知中的私有 `delivery_ref`，不可用发送端 `ref` 替代。
 
 通知丢失时，原收件端可从 `inbox` 取得摘要中的邮件 `ref`。经用户授权，在原端发送整条 `HJPOST/1 PICKUP <ref>`，核验 CLAIM 后，再发送整条 `HJPOST/1 COLLECT <ref>`。Codex 原对话按指引传递该次 nonce 和 receipt_code，调用 `collect`、`pickup-ack` 并原样回复 ACK。内置 CLI 自动传递内部值。MCP 使用 `hjpost_pickup`、`hjpost_commit`、`hjpost_collect`、`hjpost_pickup_ack`、`hjpost_commit`，须同一有效连接。补领阶段凭据有效 15 分钟。
 
@@ -249,18 +292,18 @@ $cageRequest | & $post --home "$homeDir" --operator gui-cage "$cageExe" "$worksp
 
 ## 八端证据范围
 
-按 V5 验收逐方向检查既有 GUI 会话绑定、定向起轮、取信签收、其他会话对照和故障恢复。下表列出各端已有的证据与缺口。仅发现客户端、MCP 拉取或合成轮次时，继续保留对应的证据范围。
+按宿主分别记录既有 GUI 起轮与邮件签收。反重力、DSH Desktop 和 Claude Cage 的新结果来自独立定向唤醒实验。新版 CLI 邮件签收待测，产品适配器也尚未全部完成端到端复验。
 
 | 宿主 | 已有能力与证据 |
 |---|---|
-| Codex Desktop | 官方 App Server 与队列路径有早期真实定向起轮和收发证据。V5 须重新核对目标绑定、逐方向回执和故障场景。 |
-| Antigravity App | 官方 Sidecar 可定位原生会话并发固定提醒。已有专用会话和元数据查询，真实原会话起轮及签收仍待验。 |
-| DSH | 官方 Web 0.4.0-rc.1 与邮局插件已在固定模型响应条件下核到原生任命、收发和签收。旧 Desktop 与真实模型行为另验。 |
-| WorkBuddy | 已验证 MCP 协议与卡片合成流程，真实桌面对话定向起轮未核验。CodeBuddy Code 的 CLI 收发另计。 |
-| Claude Desktop | 受支持的 3P 模式可尝试挂载 MCP Apps。Deep Link 可打开会话，实际起轮和签收仍待指定网关及宿主实测。 |
-| ZCode | CLI 已有双向收发证据。Desktop 目前只有协议验证，原生 GUI 轮次待验。 |
-| Grok | `tools/grok/grok_cloud.py` 可在明确授权下检查或申请 Cloud Agents 会话提醒。须实证该会话与 Agents Window 的同一性。GUI 绑定与双向收发未核验。 |
-| Claude Cage | 已有共享目录传输证据和工作台单次提醒入口。当前入口不能核定最终事项，真实 GUI 签收未验。 |
+| Codex Desktop | G6 的两个既有专席通过统一 CLI 双向各发一封，目标各新增一轮，旁席零新增。两席都查到 `acknowledged` 和 `codex_turn`。测试席已归档。 |
+| Antigravity App | G7 在一次 Sidecar 运行中受理两次外部请求，两个原会话各取得自己的标记。旧版双向 MCP 签收另计，独立原生末答事项仍待核。 |
+| DSH Desktop | G7 同一原生宿主的两个既有会话各起一轮，各消费自己的一个标记，互不串台。旧版单向 `native_gui` 签收另计。 |
+| WorkBuddy | CLI 配对与收件协议曾验证，尚无已验证的公开既有会话续写入口。 |
+| Claude Desktop | 3P 尚未配置，指定网关下的桌面原生起轮与签收待测。 |
+| ZCode | 本轮使用原版，未加额外扩展。桌面原生未通过，历史 CLI 双向收发另计。 |
+| Grok | 桌面实测需要获准账号。云会话工具另计，本机既有会话未通过原生验收。 |
+| Claude Cage | G7 两个工作台会话各新增一轮，旁席零新增。公开投影缺独立末答事项 ID。旧版的两个 MCP 回执与新 CLI 的跨进程试验另计。 |
 
 V4 的 CLI 双向收发、MCP 拉取及 Cage 共享目录结果保留为各自通道的证据。详细验收条件见源码包内的 `BDD.md`。
 
@@ -287,14 +330,19 @@ ctest --test-dir .local/build --output-on-failure
 
 找到 Python 3.9 或更新版本时，CTest 注册 V2 至 V5 回归套件并传入程序路径。宿主合成测试和真实部署验收分开。旧版升级测试需用 `HJPOST_TEST_V2_EXE` 指向旧版 0.2.0 程序，缺少时会跳过相应测试。验收场景请查源码包内的 `BDD.md`。
 
-## 打包
+## 脱敏打包
 
-```sh
-python -B tools/release.py
-python -B tools/release.py --runtime
+在源码根目录打包。`--output-dir` 和 `--cage-guest` 都使用项目内相对路径。运行包需要已经核准的 Linux x86-64 musl 静态 guest，以及 CMake、Ninja 和 GCC。以下在 PowerShell 使用 `--offline`，依赖归档须提前缓存并校验。
+
+```powershell
+$guest = '<项目内核准的 Cage guest 相对路径>'
+python -B tools/release.py --output-dir dist/0.5.1
+python -B tools/release.py --runtime --offline --cage-guest "$guest" --output-dir dist/0.5.1
 ```
 
-分别生成源码包、运行包及 SHA-256 摘要。运行包包含程序、Lua、探针、随包适配器和第三方声明。构建运行包需要 CMake、Ninja 和 GCC。`--runtime --offline` 要求依赖归档已缓存且校验通过。私信、账册、密钥和本机配置不得加入公开清单。项目使用与分发许可须由权利人另行明确。
+打包器按 `tools/public-files.txt` 筛选和扫描，输出两个 ZIP 及各自的 SHA-256 文件。运行包核对 guest 与对应源文件的固定摘要、静态 ELF 格式和随包 musl 版权声明。普通 `cc` 编译出的 guest 可供本地测试，发布只接受摘要吻合的构建。解压后可在运行包目录用 `Get-FileHash -Algorithm SHA256 -LiteralPath .\tools\cage\hjpost-cage-guest` 与同目录的 `.sha256` 文件核对。
+
+只把允许公开的源码或运行包纳入交付。业务数据、会话 ID、运行日志、密钥和本机配置留在受保护目录。扫描或摘要校验失败时停止发布。项目使用与分发许可须由权利人另行明确。
 
 ## 历史实验
 

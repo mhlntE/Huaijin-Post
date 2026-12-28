@@ -18,6 +18,7 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <shellapi.h>
+#include <sddl.h>
 #include <fcntl.h>
 #include <io.h>
 #else
@@ -39,6 +40,7 @@ typedef struct {
     char **values;
     int command_index;
     const char *command;
+    const char *seat_file;
 } launch;
 
 typedef enum { DIR_PRESENT, DIR_MISSING, DIR_INVALID } directory_status;
@@ -675,12 +677,148 @@ static void open_safe_libraries(lua_State *L, hj_runtime *runtime)
     lua_setglobal(L, "require");
 }
 
-static void register_hj(lua_State *L, hj_runtime *runtime)
+/* A seat is an opaque local capability. Lua may create just the operator's
+ * explicitly named new file. Neither the token nor the path goes into JSON. */
+static char *seat_path(const char *path)
 {
+    if (!path || !*path || strlen(path) >= PATH_BYTES) return NULL;
+#ifdef _WIN32
+    if (is_separator(path[0]) || strchr(path + 1, ':') != path + 1 || strchr(path + 2, ':')) return NULL;
+#endif
+    return normalize_home(path);
+}
+
+enum { SEAT_BYTES = 36 + 1 + 32 + 1 };
+
+#ifndef _WIN32
+/* On shared mounts which do not implement POSIX modes, a launcher may
+ * instead pass a private anonymous descriptor. Never touch stdio, devices,
+ * named files or a pre-existing payload through this interface. */
+static int seat_descriptor(const char *name)
+{
+    if (strncmp(name, "fd:", 3) || name[3] < '1' || name[3] > '9') return -1;
+    int fd = 0;
+    for (const char *s = name + 3; *s; ++s) {
+        if (*s < '0' || *s > '9' || fd > (INT_MAX - (*s - '0')) / 10) return -1;
+        fd = fd * 10 + (*s - '0');
+    }
+    return fd > 2 ? fd : -1;
+}
+
+static bool private_seat(int fd, bool anonymous, off_t expected)
+{
+    struct stat info;
+    return fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_uid == geteuid() &&
+           (info.st_mode & 077) == 0 && info.st_nlink == (anonymous ? 0u : 1u) &&
+           info.st_size == expected;
+}
+#endif
+
+static const char *create_seat_file(const char *path, const char *bytes)
+{
+    const char *failure = "cli_seat_create_failed";
+#ifdef _WIN32
+    wchar_t *wide = hj_widen(path);
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    if (wide == NULL || !ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;FA;;;OW)", SDDL_REVISION_1, &descriptor, NULL)) {
+        free(wide);
+        return failure;
+    }
+    SECURITY_ATTRIBUTES access = {sizeof(access), descriptor, FALSE};
+    HANDLE file = CreateFileW(wide, GENERIC_WRITE, 0, &access, CREATE_NEW,
+                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    LocalFree(descriptor);
+    free(wide);
+    if (file == INVALID_HANDLE_VALUE) return failure;
+    DWORD written = 0;
+    bool ok = GetFileType(file) == FILE_TYPE_DISK &&
+              WriteFile(file, bytes, SEAT_BYTES, &written, NULL) && written == SEAT_BYTES &&
+              FlushFileBuffers(file);
+    return CloseHandle(file) && ok ? NULL : failure;
+#else
+    int fd = seat_descriptor(path);
+    bool anonymous = fd >= 0;
+    if (!anonymous) fd = open(path, O_CREAT | O_WRONLY | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return failure;
+    if (!private_seat(fd, anonymous, 0)) {
+        if (!anonymous) close(fd);
+        return "cli_seat_permissions";
+    }
+    size_t used = 0;
+    while (used < SEAT_BYTES) {
+        ssize_t n = pwrite(fd, bytes + used, SEAT_BYTES - used, (off_t)used);
+        if (n == -1 && errno == EINTR) continue;
+        if (n <= 0) break;
+        used += (size_t)n;
+    }
+    bool ok = used == SEAT_BYTES && fsync(fd) == 0;
+    if (!anonymous && close(fd)) ok = false;
+    return ok ? NULL : failure;
+#endif
+}
+
+static int lua_write_seat(lua_State *L)
+{
+    size_t size = 0;
+    const char *bytes = luaL_checklstring(L, 1, &size);
+    const char *target = lua_tostring(L, lua_upvalueindex(1));
+    char *path = seat_path(target);
+#ifndef _WIN32
+    if (!path && seat_descriptor(target) >= 0) path = strdup(target);
+#endif
+    const char *error = path && size == SEAT_BYTES && bytes[36] == '\n' && bytes[69] == '\n'
+                        ? create_seat_file(path, bytes) : "cli_seat_create_failed";
+    free(path);
+    if (error) return hj_error(L, error);
+    return 0;
+}
+
+static void register_seat(lua_State *L, const launch *args)
+{
+    if (args->command_index == 1 && args->count == 7 &&
+        (strcmp(args->command, "pair-cli") == 0 || strcmp(args->command, "gui") == 0)) {
+        lua_pushstring(L, args->values[6]);
+        lua_pushcclosure(L, lua_write_seat, 1);
+        lua_setfield(L, -2, "write_seat");
+    }
+    if (!args->seat_file) return;
+#ifndef _WIN32
+    int fd = seat_descriptor(args->seat_file);
+    if (fd >= 0) {
+        char value[SEAT_BYTES];
+        if (!private_seat(fd, true, SEAT_BYTES) || pread(fd, value, sizeof(value), 0) != SEAT_BYTES)
+            hj_error(L, "cli_seat_unavailable");
+        lua_pushlstring(L, value, sizeof(value));
+        lua_setfield(L, -2, "seat");
+        return;
+    }
+#endif
+    char *path = seat_path(args->seat_file);
+    FILE *file = path ? hj_fopen_read(path) : NULL;
+    free(path);
+    if (!file) hj_error(L, "cli_seat_unavailable");
+    char bytes[SEAT_BYTES + 1];
+#ifndef _WIN32
+    if (!private_seat(fileno(file), false, SEAT_BYTES)) {
+        fclose(file);
+        hj_error(L, "cli_seat_unavailable");
+    }
+#endif
+    bool ok = fread(bytes, 1, sizeof(bytes), file) == SEAT_BYTES && feof(file) && !ferror(file);
+    if (fclose(file) != 0 || !ok) hj_error(L, "cli_seat_unavailable");
+    lua_pushlstring(L, bytes, SEAT_BYTES);
+    lua_setfield(L, -2, "seat");
+}
+
+static void register_hj(lua_State *L, const launch *args)
+{
+    hj_runtime *runtime = args->runtime;
     static const luaL_Reg functions[] = {
         {"now", lua_now}, {"sleep", lua_sleep}, {"stopping", lua_stopping}, {"random", lua_random}, {NULL, NULL}
     };
     luaL_newlib(L, functions);
+    register_seat(L, args);
     lua_pushstring(L, runtime->home);
     lua_setfield(L, -2, "home");
     lua_pushstring(L, runtime->home_source);
@@ -718,7 +856,7 @@ static int run_lua(lua_State *L)
     const launch *args = lua_touserdata(L, lua_upvalueindex(1));
     hj_runtime *runtime = args->runtime;
     open_safe_libraries(L, runtime);
-    register_hj(L, runtime);
+    register_hj(L, args);
     load_source(L, runtime, "main.lua", "lua_missing");
     lua_call(L, 0, 1);
     if (!lua_isfunction(L, -1)) {
@@ -859,7 +997,11 @@ static int execute(int argc, char **argv)
         .lock_fd = -1,
 #endif
     };
-    const char *startup = runtime.exe_dir == NULL ? "executable_path_unavailable" :
+    char *seat_file = environment("HJPOST_SEAT_FILE");
+    const bool conflicting_seat = seat_file != NULL && (runtime.thread_id != NULL || command_index != 0 ||
+                                  strcmp(command, "init") == 0);
+    const char *startup = conflicting_seat ? "cli_seat_conflict" :
+                          runtime.exe_dir == NULL ? "executable_path_unavailable" :
                           configure_home(&runtime, home, command);
     int status;
     if (startup != NULL) {
@@ -871,7 +1013,7 @@ static int execute(int argc, char **argv)
         } else {
             const launch args = {
                 .runtime = &runtime, .count = count, .values = values,
-                .command_index = command_index, .command = command
+                .command_index = command_index, .command = command, .seat_file = seat_file
             };
             lua_pushlightuserdata(L, (void *)&args);
             lua_pushcclosure(L, run_lua, 1);
@@ -893,6 +1035,7 @@ static int execute(int argc, char **argv)
     free(runtime.home);
     free(runtime.exe_dir);
     free(runtime.thread_id);
+    free(seat_file);
     return status;
 }
 

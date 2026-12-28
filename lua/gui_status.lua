@@ -3,19 +3,30 @@ local G = {}
 local catalog = {
     {
         platform = "codex-desktop",
-        evidence_level = "historical_native",
+        evidence_level = "native_receipt", cli_native_verified = true,
+        native_evidence = {
+            level = "native_receipt", recorded_in = "G6", bidirectional = true, bound_sessions = 2,
+            targeted_notices = 2, target_turns = 2, bystander_turns = 0, native_receipts = 2,
+            receipt_kind = "codex_turn", sender_status_checks = 2, archived_sessions = 2,
+        },
         official = {
             kind = "codex_app_server",
             command = "--operator discover",
             scope = "native_session",
             requirements = "An authorized Codex workspace with the official App Server and native queue.",
         },
-        limitation = "Historical Desktop trials verified native turns. Live session verification and V5 acceptance are separate.",
+        limitation = "G6 verified both directions between two existing Codex Desktop test conversations. The test seats are archived.",
         next_step = "In an authorized workspace, verify the existing Desktop session and its native turn evidence.",
     },
     {
         platform = "antigravity-desktop",
         evidence_level = "provider_api",
+        native_evidence = {
+            level = "mcp_receipt", recorded_in = "G6", bidirectional = true,
+            targeted_notices = 2, native_wakes = 2, mail_pickups = 2,
+            bystander_reply_groups_added = 0, receipt_kind = "mcp_response",
+            mcp_receipts = 2, native_receipts = 0, independent_final_item_id_observed = false,
+        },
         official = {
             kind = "official_sidecar",
             path = "tools/antigravity/antigravity-desktop-sidecar.ps1",
@@ -25,12 +36,17 @@ local catalog = {
         },
         card = "Confirm MCP Apps and ui/message in Antigravity Desktop independently of Sidecar support.",
         cli = "antigravity",
-        limitation = "The App Sidecar submits one fixed notice to an approved existing conversation. Submission leaves native wake and receipt verification pending.",
-        next_step = "Use the bundled Sidecar configuration examples, then verify the exact native conversation.",
+        limitation = "G6 observed targeted wakes, mail pickup and MCP receipts in both directions. The desktop groups visible replies and did not expose independent turn or final item IDs.",
+        next_step = "Use provider turn and final item evidence to verify a native receipt in the exact conversation.",
     },
     {
         platform = "dsh-desktop",
         evidence_level = "protocol_only",
+        native_evidence = {
+            level = "native_receipt", recorded_in = "G6",
+            bound_sessions = 2, native_wakes = 1, mail_pickups = 1,
+            receipt_kind = "native_gui", native_receipts = 1,
+        },
         official = {
             kind = "dsh_web_plugin",
             path = "tools/dsh/index.mjs",
@@ -38,10 +54,17 @@ local catalog = {
             scope = "web_only",
             requirements = "Use the DSH Web 0.4.0-rc.1 SDK, Node 24.22.3 through 24.x or 26.13.1 and newer, and allowlisted Web sessions.",
         },
+        desktop = {
+            kind = "dsh_desktop_plugin",
+            path = "tools/dsh/desktop-profile.patch.example.yml",
+            command = "& '<bundled-dsh.cmd>' plugin --profile desktop add 'link:<approved-tools/dsh>' --offline --ignore-scripts",
+            scope = "desktop_profile_allowlisted_sessions",
+            requirements = "Use DSH Desktop 0.4.0-rc.1 and an approved Desktop profile. Configure only the designated native session IDs.",
+        },
         card = "Confirm MCP Apps and ui/message in DSH Desktop itself. The Web plugin exercises a different host.",
         cli = "dsh",
-        limitation = "The bundled plugin uses official DSH Web follow-up and event APIs. Native Desktop messaging remains unverified.",
-        next_step = "Check MCP Apps in Desktop, or configure and test the separate DSH Web plugin.",
+        limitation = "G6 observed one native Desktop receipt before the CLI change. Both directions require a new native check.",
+        next_step = "Use the CLI linked to each desktop seat and verify both native receipts in the original sessions.",
     },
     {
         platform = "workbuddy",
@@ -49,7 +72,7 @@ local catalog = {
         card = "Confirm ui/message in the WorkBuddy desktop card host. Embedded view and CodeBuddy Web support alone leave it unverified.",
         cli = "workbuddy-code",
         limitation = "Mounted card evidence is available at the protocol layer. Native targeted wake in WorkBuddy needs host verification.",
-        next_step = "Mount the card in one authorized WorkBuddy conversation and verify the host prompt action.",
+        next_step = "Verify the authorized WorkBuddy conversation can run the CLI with its own seat and receive an exact wake.",
     },
     {
         platform = "claude-desktop",
@@ -57,7 +80,7 @@ local catalog = {
         card = "Use an approved Claude Desktop mode with 3P MCP Apps support and verify ui/message in that conversation.",
         cli = "claude-code",
         limitation = "A Deep Link opens an existing conversation. A supported, mounted 3P MCP App can request a prompt, subject to host behavior.",
-        next_step = "Check MCP Apps support in the approved Desktop mode and verify the target conversation's actual turn.",
+        next_step = "Verify a CLI send and an exact native turn in the approved Claude Desktop mode.",
     },
     {
         platform = "zcode",
@@ -65,7 +88,7 @@ local catalog = {
         card = "Confirm MCP Apps and ui/message support in the ZCode Desktop release before using a card.",
         cli = "zcode-cli",
         limitation = "Existing ZCode CLI evidence covers the separate CLI. Native turns in ZCode Desktop remain unverified.",
-        next_step = "Check whether the authorized ZCode Desktop supports MCP Apps in the target conversation.",
+        next_step = "Verify the target ZCode Desktop conversation, its CLI environment and its native wake.",
     },
     {
         platform = "grok-desktop",
@@ -80,11 +103,17 @@ local catalog = {
         card = "Confirm MCP Apps and ui/message on the selected Agents Window surface independently of Cloud Agents.",
         cli = "grok-build",
         limitation = "The Cloud Agents helper submits a follow-up to an existing cloud session. Agents Window identity and local GUI turns require separate verification.",
-        next_step = "Verify access to the Cloud Agents API, then independently verify the designated session in Agents Window.",
+        next_step = "Verify the existing Agents Window session and its local CLI environment.",
     },
     {
         platform = "claude-cage",
         evidence_level = "provider_api",
+        native_evidence = {
+            level = "mcp_receipt", recorded_in = "G6", bidirectional = true,
+            targeted_notices = 2, target_turns = 2, bystander_turns = 0,
+            receipt_kind = "mcp_response", mcp_receipts = 2, native_receipts = 0,
+            independent_final_item_id_observed = false,
+        },
         official = {
             kind = "shared_agent_workbench",
             command = "--operator gui-cage <cage-exe> <workspace> <shared-session-id> <desktop-terminal-id> <request-id> --authorize",
@@ -93,8 +122,8 @@ local catalog = {
         },
         card = "Confirm MCP Apps and ui/message in the selected Cage GUI host. A shared-folder MCP connection provides transport only.",
         cli = "claude-cage-code",
-        limitation = "The shared workbench route can report acceptance or an observed turn. Its evidence lacks the final item ID required for a native receipt.",
-        next_step = "Verify the shared Claude Code workbench and its terminal before authorizing a single notice.",
+        limitation = "G6 recorded a turn in each of two existing conversations and used MCP response receipts. The independent final item ID required for a native receipt was unavailable.",
+        next_step = "Obtain an independently observable final item ID from the approved native host and verify the native receipt.",
     },
 }
 
@@ -116,18 +145,34 @@ end
 
 local function entrypoints(spec)
     local entries = hj.array()
+    if spec.platform ~= "codex-desktop" then
+        entries[#entries + 1] = {
+            kind = "agent_cli", scope = "paired_conversation",
+            command = "--operator pair-cli " .. spec.platform .. " <title> <scope> <native-id> <absolute-seat-file>",
+            send = "hjpost send <role> <idempotency-key> <body>",
+            requirements = "Use an approved per-conversation CLI environment. A paired seat does not prove a running GUI.",
+        }
+    end
+    if spec.platform == "claude-cage" then
+        entries[#entries + 1] = {
+            kind = "cage_cli", scope = "dedicated_shared_channel",
+            command = "--operator cage-cli <title> <scope> <native-id> <absolute-new-channel>",
+            requirements = "Use one trusted shared channel per conversation. The guest runs hjpost with HJPOST_CAGE_CLI.",
+        }
+    end
     if spec.official then entries[#entries + 1] = spec.official end
+    if spec.desktop then entries[#entries + 1] = spec.desktop end
     if not spec.card then return entries end
 
     local platform = spec.platform
     entries[#entries + 1] = {
-        kind = "gui_app", command = "--operator gui-app " .. platform .. " <title>",
+        kind = "gui_app", can_send = false, command = "--operator gui-app " .. platform .. " <title>",
         scope = "mounted_view_if_supported",
-        requirements = spec.card .. " Mount in the authorized conversation and use the card's explicit send action.",
+        requirements = spec.card .. " Optional compatibility path for receiving only.",
         limitation = "A host-accepted prompt request is widget evidence. Verify a native turn separately.",
     }
     entries[#entries + 1] = {
-        kind = "mcp", command = "--operator mcp " .. platform .. " <title>",
+        kind = "mcp", can_send = false, command = "--operator mcp " .. platform .. " <title>",
         scope = "connection_pull_only",
     }
     entries[#entries + 1] = {
@@ -156,10 +201,13 @@ function G.get()
         local installed = candidate and candidate.found == true or false
         rows[#rows + 1] = {
             platform = spec.platform,
+            outbound = "hjpost send", cli_native_verified = spec.cli_native_verified == true,
             installed = source == "unknown" and hj.null or installed,
             discovery_source = source,
             entrypoints = entrypoints(spec),
             evidence_level = spec.evidence_level,
+            native_evidence = spec.native_evidence or { level = "not_verified" },
+            live_session_status = "not_checked",
             v5_verified = false,
             limitation = spec.limitation,
             next_step = next_step(spec, installed, source),

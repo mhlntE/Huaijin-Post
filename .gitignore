@@ -11,6 +11,10 @@
 !/assets/hjpost.ico
 !/assets/hjpost.png
 
+!/licenses/
+/licenses/*
+!/licenses/musl-COPYRIGHT.txt
+
 !/src/
 /src/*
 !/src/main.c
@@ -65,7 +69,9 @@
 !/tests/test_v4_writer.py
 !/tests/test_v5_bridge.py
 !/tests/test_v5_antigravity.py
+!/tests/test_antigravity_standby.py
 !/tests/test_v5_cage_gui.py
+!/tests/test_v5_cage_launcher.py
 !/tests/test_v5_dsh.py
 !/tests/test_v5_grok.py
 !/tests/test_v5_gui.py
@@ -84,9 +90,16 @@
 !/tools/antigravity/antigravity-desktop.config.example.json
 !/tools/antigravity/antigravity-desktop.sidecar.example.json
 !/tools/antigravity/antigravity-desktop.integration.md
+!/tools/antigravity/antigravity-cli.config.example.json
+!/tools/cage/
+/tools/cage/*
+!/tools/cage/README.md
+!/tools/cage/claude-cage.mcp.example.json
+!/tools/cage/guest-launcher.sh
 !/tools/dsh/
 /tools/dsh/*
 !/tools/dsh/adapter.test.mjs
+!/tools/dsh/desktop-profile.patch.example.yml
 !/tools/dsh/index.mjs
 !/tools/dsh/native-proof.mjs
 !/tools/dsh/package.json
