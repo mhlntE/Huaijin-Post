@@ -19,6 +19,12 @@ from zipfile import ZIP_STORED, ZipFile, ZipInfo
 MANIFEST = "tools/public-files.txt"
 SOURCE_REQUIRED = {"README.md", MANIFEST, "tools/release.py"}
 RUNTIME_FILES = {"README.md", "tools/codex_probe.py", "tools/codex_roster.py"}
+ICON_DIGESTS = {
+    "assets/hjpost.png": "b5c053b9ac22975ca3bdf7d851088f31f35ac40368d210a4a559198f35726e58",
+    "assets/hjpost.ico": "461a7946e81d42629439349f9576520759d09dcef23610d6c65ea661056591f0",
+}
+ICON_RESOURCE = "src/v2/hjpost.rc"
+ICON_RESOURCE_DECLARATION = b'1 ICON "hjpost.ico"\n'
 RUNTIME_LUA = {
     f"lua/{name}.lua"
     for name in (
@@ -31,7 +37,8 @@ V2_NOTICES = "THIRD_PARTY.md"
 NATIVE_BUILD_FILES = {
     V2_BUILD_RULES, V2_NOTICES, "CMakeLists.txt",
     "src/v2/adapter.c", "src/v2/cage.c", "src/v2/main.c", "src/v2/platforms.c", "src/v2/session.c",
-} | RUNTIME_LUA
+    ICON_RESOURCE,
+} | RUNTIME_LUA | ICON_DIGESTS.keys()
 NATIVE_REGRESSION_FILES = {
     "tests/test_v4_idle.py", "tests/test_v4_reads.py", "tests/test_v4_service_contention.py",
     "tests/test_v4_writer.py",
@@ -43,9 +50,9 @@ DEPENDENCY_PIN = re.compile(
     r'(?m)^[ \t]*hjpost_fetch_dependency\("\$\{cache\}"\s+"https://[^"]+"\s+'
     r'"([A-Za-z0-9_.-]+)"\s+(SHA256|SHA3_256)\s+"([0-9a-f]{64})"'
 )
-ROOT_FILES = SOURCE_REQUIRED | RUNTIME_FILES | RUNTIME_LUA | {
+ROOT_FILES = SOURCE_REQUIRED | RUNTIME_FILES | RUNTIME_LUA | ICON_DIGESTS.keys() | {
     ".gitattributes", ".gitignore", "BDD.md", "CMakeLists.txt", "LICENSE",
-    V2_BUILD_RULES, V2_NOTICES, "tests/v2_fixture.py",
+    V2_BUILD_RULES, V2_NOTICES, ICON_RESOURCE, "tests/v2_fixture.py",
 }
 CODE_FILE = re.compile(r"(?:include/[A-Za-z0-9_-]+\.h|src/(?:v2/)?[A-Za-z0-9_-]+\.[ch]|tests/test_[A-Za-z0-9_-]+\.(?:c|py))")
 COMPONENT = re.compile(r"[A-Za-z0-9_.-]+")
@@ -285,8 +292,20 @@ def scan_binary(name, content):
                 check(content[start:end].decode(encoding, errors="replace"), encoding, "replace", start)
 
 
+def scan_member(name, content):
+    if name in ICON_DIGESTS:
+        if sha256(content).hexdigest() != ICON_DIGESTS[name]:
+            raise ReleaseError("asset-digest", name)
+    elif name in RUNTIME_BINARIES:
+        scan_binary(name, content)
+    else:
+        scan_text(name, content)
+        if name == ICON_RESOURCE and content != ICON_RESOURCE_DECLARATION:
+            raise ReleaseError("icon-resource", name)
+
+
 def has_native_sources(names):
-    return V2_BUILD_RULES in names or V2_NOTICES in names or any(
+    return V2_BUILD_RULES in names or V2_NOTICES in names or bool(ICON_DIGESTS.keys() & names) or any(
         name.startswith(("src/v2/", "lua/")) for name in names
     )
 
@@ -325,9 +344,10 @@ def collect_sources(root):
         value = read_file(root, name.split("/"), location, MAX_SOURCE)
         if name == MANIFEST and value != manifest:
             raise ReleaseError("changed-input", location)
-        # Match the public repository's LF text attributes across checkouts.
-        value = value.replace(b"\r\n", b"\n")
-        scan_text(name, value)
+        if name not in ICON_DIGESTS:
+            # Match the public repository's LF text attributes across checkouts.
+            value = value.replace(b"\r\n", b"\n")
+        scan_member(name, value)
         total += len(value)
         if total > MAX_PAYLOAD:
             raise ReleaseError("bundle-too-large", "manifest")
@@ -492,10 +512,10 @@ def build_legacy_runtime(files, scratch):
 def build_runtime(root, files, offline):
     if not RUNTIME_FILES <= files.keys():
         raise ReleaseError("incomplete-manifest", "runtime files")
-    scratch = directory_path(root, [".local", "v4", "package"], "runtime build", create=True)
+    scratch = directory_path(root, [".local", "v41", "package"], "runtime build", create=True)
     if has_native_sources(files):
         binaries = build_v2_runtime(root, files, scratch, offline)
-        runtime_files = RUNTIME_FILES | RUNTIME_LUA | {V2_NOTICES}
+        runtime_files = RUNTIME_FILES | RUNTIME_LUA | {V2_NOTICES} | ICON_DIGESTS.keys()
     else:
         binaries = build_legacy_runtime(files, scratch)
         runtime_files = RUNTIME_FILES
@@ -527,10 +547,7 @@ def verify_zip(archive_bytes, files, expected_digest):
             content = archive.read(member)
             if content != files[name]:
                 raise ReleaseError("changed-member", name)
-            if name in RUNTIME_BINARIES:
-                scan_binary(name, content)
-            else:
-                scan_text(name, content)
+            scan_member(name, content)
 
 
 def build_release(root, output_parts, runtime, offline=False):

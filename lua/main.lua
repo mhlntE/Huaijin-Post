@@ -1,4 +1,4 @@
-local version = "0.4.0"
+local version = "0.4.1"
 local schema = 4
 local upgradeable = { [2] = true, [3] = true }
 local station_providers = {antigravity = true, ["claude-code"] = true, dsh = true,

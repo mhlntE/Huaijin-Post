@@ -98,3 +98,10 @@
 Windows 隔离实验已核验 Codex GUI 与原生 TUI、邮局内置 CLI 的双向收发及补领。独立 CLI 已核验 Codex 与 Claude Cage、反重力与 Claude Code、反重力与 DSH、腾讯 CodeBuddy Code 与 DSH 的双向收发。Windows 与真实 Cage 共享目录也已双向验证。
 
 双向暂缓通知、退出并恢复原会话后，已通过 COLLECT 签收。七类 MCP 仅完成官方 SDK 合成验证。ZCode CLI 已验证通过官方附件接口发信至 Codex，未登录的 Grok 不计通过。其他真实宿主须逐项验证，MCP 不计作 GUI 自动唤醒。
+
+## V4 软件图标验收
+
+- **V4-ICON-01** 检查 Windows 两个可执行文件的图标资源，均内嵌同一多尺寸图标；在常见显示尺寸下能辨认原 API 品牌标识与信封。
+- **V4-ICON-02** 分别检查源码包和运行包，PNG 与 ICO 均可独立取用并正常打开，内容与内嵌图标一致。
+- **V4-ICON-03** 在测试产物中替换任一图标或篡改资源后尝试发布，校验应拒绝并指出不一致。
+- **V4-ICON-04** 在无 Windows 资源编译工具的 Linux 环境构建，核心构建与测试不依赖该工具；Windows 图标资源仍由 Windows 构建验收。

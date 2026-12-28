@@ -258,7 +258,7 @@ local function initialize(state, id, params)
     state.phase = "negotiated"
     emit(state, id, "result", {
         protocolVersion = version, capabilities = {tools = {}},
-        serverInfo = {name = "hjpost", title = "Huaijin Post", version = "0.4.0"},
+        serverInfo = {name = "hjpost", title = "Huaijin Post", version = "0.4.1"},
         instructions = "This connection manages one explicitly appointed mailbox seat. Use hjpost_next "
             .. "to pull a notice. Preparation tools return a challenge; echo its final text using "
             .. "hjpost_commit to submit connection evidence. A new connection requires a new "

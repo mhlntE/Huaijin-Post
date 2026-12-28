@@ -6,12 +6,14 @@ import json
 import os
 import runpy
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
+import zlib
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -34,11 +36,28 @@ DEPENDENCY_RULES = "cmake/HuaijinDependencies.cmake"
 DEPENDENCY_ARCHIVES = ("cJSON-1.7.19.tar.gz", "lua-5.5.1.tar.gz", "sqlite-amalgamation-3550000.zip")
 SOURCE = "huaijin-post-source.zip"
 RUNTIME = "huaijin-post-runtime.zip"
+PNG = "assets/hjpost.png"
+ICO = "assets/hjpost.ico"
+RESOURCE = "src/v2/hjpost.rc"
+ICONS = (PNG, ICO)
+
+
+def tiny_icon():
+    def chunk(name, content):
+        body = name + content
+        return struct.pack(">I", len(content)) + body + struct.pack(">I", zlib.crc32(body))
+
+    png = (
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(b"\x00\x34\x59\x78\xff")) + chunk(b"IEND", b"")
+    )
+    ico = struct.pack("<HHHBBBBHHII", 0, 1, 1, 1, 1, 0, 0, 1, 32, len(png), 22) + png
+    return {PNG: png, ICO: ico}
 
 
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
-        fixture_home = PROJECT / ".local" / "v4" / "package"
+        fixture_home = PROJECT / ".local" / "v41" / "package"
         fixture_home.mkdir(parents=True, exist_ok=True)
         self.tmp = tempfile.TemporaryDirectory(dir=fixture_home)
         self.addCleanup(self.tmp.cleanup)
@@ -75,8 +94,10 @@ class ReleaseTests(unittest.TestCase):
     def native_release_fixture(self):
         self.runtime_fixture()
         names = (self.root / "tools/public-files.txt").read_text(encoding="utf-8").splitlines()
+        icons = tiny_icon()
         self.manifest([
-            *names, *RUNTIME_LUA, *STORAGE_TEST_FILES, DEPENDENCY_RULES, "CMakeLists.txt", "THIRD_PARTY.md",
+            *names, *RUNTIME_LUA, *STORAGE_TEST_FILES, *icons, RESOURCE,
+            DEPENDENCY_RULES, "CMakeLists.txt", "THIRD_PARTY.md",
             "src/v2/main.c", "src/v2/session.c", "src/v2/adapter.c", "src/v2/cage.c", "src/v2/platforms.c",
         ])
         for name in RUNTIME_LUA:
@@ -96,6 +117,14 @@ class ReleaseTests(unittest.TestCase):
         )
         self.write("src/v2/platforms.c", "int fixture_platforms(void) { return 0; }\n")
         self.write("src/main.c", "int main(void) { return 0; }\n")
+        for name, content in icons.items():
+            self.write(name, content)
+        self.write(RESOURCE, '1 ICON "hjpost.ico"\n')
+        # Override only the approved digests in the isolated test checkout.
+        pins = {name: hashlib.sha256(content).hexdigest() for name, content in icons.items()}
+        script = (self.root / "tools/release.py").read_text(encoding="utf-8")
+        entry = '\nif __name__ == "__main__":'
+        self.write("tools/release.py", script.replace(entry, f"\nICON_DIGESTS = {pins!r}\n{entry}", 1))
 
     def release(self, *args):
         return subprocess.run(
@@ -171,7 +200,58 @@ class ReleaseTests(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(payload)) as archive:
             self.assertEqual(archive.namelist(), sorted(files))
             for name, raw in files.items():
-                self.assertEqual(archive.read(name), raw.replace(b"\r\n", b"\n"))
+                self.assertEqual(archive.read(name), raw if name in ICONS else raw.replace(b"\r\n", b"\n"))
+
+    def test_v4_icon_source_includes_only_exact_pinned_images_and_resource(self):
+        self.native_release_fixture()
+        names = (self.root / "tools/public-files.txt").read_text(encoding="utf-8").splitlines()
+        icons = tiny_icon()
+        payload = self.assert_package(self.release())
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            self.assertEqual({name: archive.read(name) for name in ICONS}, icons)
+            self.assertIn(RESOURCE, archive.namelist())
+        self.write("assets/extra.png", icons[PNG])
+        self.manifest([*names, "assets/extra.png"])
+        result = self.release()
+        self.assert_withheld(result)
+        self.assertIn("invalid-manifest", result.stderr)
+
+    def test_v4_icon_pins_reject_modified_source_and_final_archive(self):
+        self.native_release_fixture()
+        release = runpy.run_path(str(self.root / "tools" / "release.py"))
+        for name, data in tiny_icon().items():
+            with self.subTest(name=name):
+                changed = data + b"trailing fixture bytes"
+                self.write(name, changed)
+                result = self.release()
+                self.assert_withheld(result)
+                self.assertIn(f"asset-digest at {name}", result.stderr)
+                self.write(name, data)
+                members = {name: changed}
+                payload = release["zip_payload"](members)
+                # The whole-ZIP digest and expected bytes agree. The fixed
+                # asset approval must still reject this member.
+                with self.assertRaises(release["ReleaseError"]) as raised:
+                    release["verify_zip"](payload, members, hashlib.sha256(payload).hexdigest())
+                self.assertEqual(str(raised.exception), f"asset-digest at {name}")
+
+    def test_v4_icon_resource_rejects_different_id_path_or_extra_resource(self):
+        self.native_release_fixture()
+        release = runpy.run_path(str(self.root / "tools" / "release.py"))
+        for unsafe in (
+            b'2 ICON "hjpost.ico"\n',
+            b'1 ICON "replacement.ico"\n',
+            b'1 ICON "hjpost.ico"\n2 RCDATA "replacement.txt"\n',
+        ):
+            self.write(RESOURCE, unsafe)
+            result = self.release()
+            self.assert_withheld(result)
+            self.assertIn(f"icon-resource at {RESOURCE}", result.stderr)
+            members = {RESOURCE: unsafe}
+            payload = release["zip_payload"](members)
+            with self.assertRaises(release["ReleaseError"]) as raised:
+                release["verify_zip"](payload, members, hashlib.sha256(payload).hexdigest())
+            self.assertEqual(str(raised.exception), f"icon-resource at {RESOURCE}")
 
     def test_pkg01_v4_public_inputs_and_pkg03_lua_scan(self):
         self.native_release_fixture()
@@ -230,7 +310,9 @@ class ReleaseTests(unittest.TestCase):
         self.native_release_fixture()
         manifest = self.root / "tools/public-files.txt"
         names = manifest.read_text(encoding="utf-8").splitlines()
-        for missing in (*V4_ENTRY_FILES, *STORAGE_TEST_FILES, "lua/cli.lua", "lua/hosts.lua", "src/v2/session.c"):
+        for missing in (
+            *V4_ENTRY_FILES, *STORAGE_TEST_FILES, "lua/cli.lua", "lua/hosts.lua", "src/v2/session.c", *ICONS, RESOURCE,
+        ):
             with self.subTest(missing=missing):
                 self.manifest([name for name in names if name != missing])
                 result = self.release()
@@ -274,8 +356,9 @@ class ReleaseTests(unittest.TestCase):
         unpacked = self.sandbox / "合成运行 包"
         with zipfile.ZipFile(io.BytesIO(payload)) as archive:
             self.assertEqual(archive.namelist(), sorted(
-                ["README.md", "THIRD_PARTY.md", v1_app, native_app, *RUNTIME_LUA, *RUNTIME_TOOLS]
+                ["README.md", "THIRD_PARTY.md", v1_app, native_app, *RUNTIME_LUA, *RUNTIME_TOOLS, *ICONS]
             ))
+            self.assertEqual({name: archive.read(name) for name in ICONS}, tiny_icon())
             for name in V4_LUA:
                 self.assertEqual(archive.read(name), (self.root / name).read_bytes())
             archive.extractall(unpacked)
@@ -496,7 +579,7 @@ class ReleaseTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("gcc"), "GCC unavailable for runtime fixture")
     def test_pkg01_runtime_build_rejects_external_project_dependency(self):
         self.runtime_fixture()
-        self.write(".local/v4/package/private.h", '#define FIXTURE_TEXT "not on the public list"\n')
+        self.write(".local/v41/package/private.h", '#define FIXTURE_TEXT "not on the public list"\n')
         self.write("src/main.c", '#include <stdio.h>\n#include "../../private.h"\n'
                    'int main(void) { puts(FIXTURE_TEXT); }\n')
         result = self.release("--runtime")
@@ -580,9 +663,11 @@ class ReleaseTests(unittest.TestCase):
         unpacked = self.sandbox / "运行 包"
         with zipfile.ZipFile(io.BytesIO(payload)) as archive:
             public_text = ["README.md", "THIRD_PARTY.md", *RUNTIME_TOOLS, *RUNTIME_LUA]
-            self.assertEqual(archive.namelist(), sorted([*public_text, executable, v2_executable]))
+            self.assertEqual(archive.namelist(), sorted([*public_text, executable, v2_executable, *ICONS]))
             for member in public_text:
                 self.assertEqual(archive.read(member), files[member].replace(b"\r\n", b"\n"))
+            for name in ICONS:
+                self.assertEqual(archive.read(name), files[name])
             archive.extractall(unpacked)
         app = unpacked / v2_executable
         app.chmod(0o755)
@@ -590,7 +675,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn(b"hjpost", result.stdout)
         result = subprocess.run([str(app), "--version"], cwd=self.sandbox, capture_output=True, check=True, timeout=10)
         version = json.loads(result.stdout)
-        self.assertEqual((version["version"], version["schema"]), ("0.4.0", 4))
+        self.assertEqual((version["version"], version["schema"]), ("0.4.1", 4))
         for tool in RUNTIME_TOOLS:
             result = subprocess.run(
                 [sys.executable, "-B", str(unpacked / tool), "--help"],

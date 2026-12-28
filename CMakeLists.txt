@@ -24,7 +24,7 @@ if(CMAKE_HOST_WIN32 AND DEFINED CMAKE_C_COMPILER AND
     endif()
 endif()
 
-project(huaijin-post VERSION 0.4.0 LANGUAGES C)
+project(huaijin-post VERSION 0.4.1 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -76,6 +76,39 @@ target_link_libraries(hjpost PRIVATE hjpost_deps)
 if(WIN32)
     target_sources(hjpost PRIVATE src/v2/cage.c)
     target_link_libraries(hjpost PRIVATE bcrypt shell32 advapi32 ws2_32)
+    enable_language(RC)
+    set(icon_build_dir "${CMAKE_CURRENT_BINARY_DIR}/hjpost-resources")
+    set(icon_script "${icon_build_dir}/hjpost.rc")
+    set(icon_image "${icon_build_dir}/hjpost.ico")
+    add_custom_target(hjpost_icon_inputs
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${icon_build_dir}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/v2/hjpost.rc"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/hjpost.ico"
+            "${icon_build_dir}"
+        BYPRODUCTS "${icon_script}" "${icon_image}"
+        VERBATIM)
+    if(MINGW)
+        # windres passes the input to GCC, which can lose a Unicode absolute path.
+        set(icon_object_name hjpost-icon.obj)
+        set(icon_compile_args -O coff hjpost.rc "${icon_object_name}")
+    else()
+        set(icon_object_name hjpost-icon.res)
+        set(icon_compile_args /nologo /fo "${icon_object_name}" hjpost.rc)
+    endif()
+    set(icon_object "${icon_build_dir}/${icon_object_name}")
+    add_custom_command(OUTPUT "${icon_object}"
+        COMMAND "${CMAKE_RC_COMPILER}" ${icon_compile_args}
+        DEPENDS "${icon_script}" "${icon_image}"
+        WORKING_DIRECTORY "${icon_build_dir}"
+        VERBATIM)
+    set_source_files_properties("${icon_object}" PROPERTIES EXTERNAL_OBJECT TRUE)
+    add_custom_target(hjpost_icon DEPENDS "${icon_object}")
+    add_dependencies(hjpost_icon hjpost_icon_inputs)
+    add_dependencies(hjpost hjpost_icon)
+    add_dependencies(huaijin-post hjpost_icon)
+    target_sources(hjpost PRIVATE "${icon_object}")
+    target_sources(huaijin-post PRIVATE "${icon_object}")
 endif()
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(hjpost PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
@@ -157,6 +190,13 @@ if(BUILD_TESTING)
             hjpost_add_unittest(V4-adapter-unittest V4 240 test_v4_adapter test_v4_station test_v4_platforms)
             hjpost_add_unittest(V4-hub-unittest V4 180 test_v4_hub)
             hjpost_add_unittest(V4-cage-unittest V4 180 test_v4_cage)
+            add_test(NAME V4-icon-unittest
+                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v4_icon.py")
+            set_tests_properties(V4-icon-unittest PROPERTIES
+                LABELS V4
+                REQUIRED_FILES "$<TARGET_FILE:hjpost>;$<TARGET_FILE:huaijin-post>;${CMAKE_CURRENT_SOURCE_DIR}/assets/hjpost.ico"
+                ENVIRONMENT "HJPOST_TEST_EXE=$<TARGET_FILE:hjpost>;HJPOST_TEST_LEGACY_EXE=$<TARGET_FILE:huaijin-post>;HJPOST_TEST_ICON=${CMAKE_CURRENT_SOURCE_DIR}/assets/hjpost.ico"
+                TIMEOUT 30)
             hjpost_add_unittest(V4-contention-unittest V4 180 test_v4_service_contention test_v4_idle)
             set_tests_properties(V4-contention-unittest PROPERTIES
                 FAIL_REGULAR_EXPRESSION "OK [(]skipped=[1-9][0-9]*[)]")

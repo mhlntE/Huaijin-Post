@@ -1,5 +1,7 @@
 .gitattributes
 .gitignore
+assets/hjpost.ico
+assets/hjpost.png
 BDD.md
 cmake/HuaijinDependencies.cmake
 CMakeLists.txt
@@ -24,6 +26,7 @@ src/v2/adapter.c
 src/v2/cage.c
 src/v2/codex_win.h
 src/v2/codex.c
+src/v2/hjpost.rc
 src/v2/json.c
 src/v2/main.c
 src/v2/platforms.c
@@ -51,6 +54,7 @@ tests/test_v4_adapter.py
 tests/test_v4_bridge.py
 tests/test_v4_cage.py
 tests/test_v4_hub.py
+tests/test_v4_icon.py
 tests/test_v4_idle.py
 tests/test_v4_mcp.py
 tests/test_v4_platforms.py

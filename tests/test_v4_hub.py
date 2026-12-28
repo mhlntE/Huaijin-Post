@@ -38,7 +38,7 @@ class HubTest(V2Case):
         return legacy
 
     def test_V3_07_local_only_initializes_and_ticks_without_codex(self):
-        self.assertEqual(self.run_post("--version"), {"ok": True, "version": "0.4.0", "schema": 4})
+        self.assertEqual(self.run_post("--version"), {"ok": True, "version": "0.4.1", "schema": 4})
         home_args = ("init", self.workspace, "Project", "isolated")
         missing_codex = {"HJPOST_CODEX": str(self.base / "absent codex.exe")}
         self.assertEqual(self.run_post(*home_args, "--local-only", env=missing_codex)["schema"], 4)

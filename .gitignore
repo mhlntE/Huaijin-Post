@@ -6,6 +6,11 @@
 !/THIRD_PARTY.md
 !/CMakeLists.txt
 
+!/assets/
+/assets/*
+!/assets/hjpost.ico
+!/assets/hjpost.png
+
 !/src/
 /src/*
 !/src/main.c
@@ -16,6 +21,7 @@
 !/src/v2/cage.c
 !/src/v2/codex_win.h
 !/src/v2/codex.c
+!/src/v2/hjpost.rc
 !/src/v2/json.c
 !/src/v2/main.c
 !/src/v2/platforms.c
@@ -52,6 +58,7 @@
 !/tests/test_v4_platforms.py
 !/tests/test_v4_provider.py
 !/tests/test_v4_station.py
+!/tests/test_v4_icon.py
 !/tests/test_v4_idle.py
 !/tests/test_v4_reads.py
 !/tests/test_v4_service_contention.py

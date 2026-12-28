@@ -1,6 +1,10 @@
 # 怀瑾邮局
 
-怀瑾邮局 V4（0.4.0）是独立的早期实验软件，在本机管理经授权测试会话的岗位、邮件和签收。Windows 是当前真实宿主接入的实测平台。`platforms` 共列 16 项，各客户端能力须分别验证。
+<img src="assets/hjpost.png" width="72" alt="怀瑾邮局">
+
+[PNG 品牌图](assets/hjpost.png) · [ICO 图标](assets/hjpost.ico)
+
+怀瑾邮局 V4（0.4.1）是独立的早期实验软件，在本机管理经授权测试会话的岗位、邮件和签收。Windows 是当前真实宿主接入的实测平台。`platforms` 共列 16 项，各客户端能力须分别验证。
 
 ## 工作方式
 
@@ -181,7 +185,7 @@ cc -std=c11 -O2 -static -DHJPOST_CAGE_GUEST src/v2/cage.c -o .local/v4/guest/hjp
 
 ## 已验证范围
 
-Windows 隔离实验已核验 Codex 与 Claude Cage 原生 CLI、反重力与 Claude Code、反重力与 DSH、腾讯 CodeBuddy Code 与 DSH 的双向收发。Windows 与真实 Cage 共享目录也完成双向验证。既有 Codex GUI 与两类 CLI 及补领记录继续保留。双向暂缓通知、退出并恢复原会话后，已通过 COLLECT 签收。七类 MCP 仅有官方 SDK 合成验证。ZCode CLI 已验证通过官方附件接口发信至 Codex，未登录的 Grok 不计通过。MCP 拉取不算 GUI 自动唤醒。
+Windows 隔离实验已核验 Codex 与 Claude Cage 原生 CLI、反重力与 Claude Code、反重力与 DSH、腾讯 CodeBuddy Code 与 DSH 的双向收发。Windows 与真实 Cage 共享目录也完成双向验证。既有 Codex GUI 与两类 CLI 及补领记录继续保留。双向暂缓通知、退出并恢复原会话后，已通过 COLLECT 签收。七类 MCP 仅有官方 SDK 合成验证。ZCode CLI 与 Codex CLI 已通过官方接口双向签收。CodeBuddy Code 与 Windows Claude Code 新信已双向签收，另有旧信待核验。新增验收见 V4-16、V4-17。未登录的 Grok 不计通过。GUI 实测仅 Codex，MCP 拉取不算 GUI 自动唤醒。
 
 ## 升级旧库
 

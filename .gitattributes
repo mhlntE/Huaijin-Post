@@ -6,3 +6,6 @@
 CMakeLists.txt text eol=lf
 .gitignore text eol=lf
 .gitattributes text eol=lf
+assets/hjpost.ico binary
+assets/hjpost.png binary
+src/v2/hjpost.rc text eol=lf
