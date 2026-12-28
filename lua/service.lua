@@ -2,6 +2,7 @@ local C = require("common")
 local R = require("registry")
 local M = require("mail")
 local X = require("codex")
+local B = require("bridge")
 
 local S = {}
 local roster_interval = 30000
@@ -14,6 +15,9 @@ local proof_retry_max = 60000
 local heartbeat_interval = 2000
 local wake_batch = 4
 local proof_batch = 4
+local close_attempts = 4
+local close_retry_ms = 100
+local busy = "database_busy"
 local notices = { binding = "BIND", mail = "MAIL" }
 local proof_types = {
     binding = { verb = "BOUND", issued = "binding_proof_requested" },
@@ -52,6 +56,7 @@ end
 local function restore_sending()
     -- After a crash, a sending row never proves that the host missed the request.
     local rows = hj.sql("SELECT ref FROM outbox WHERE state = 'sending'")
+    if #rows == 0 then return end
     hj.sql("UPDATE outbox SET state = 'unknown', updated = ? WHERE state = 'sending'", hj.now())
     for _, row in ipairs(rows) do
         C.audit("wake_unknown", row.ref, "interrupted")
@@ -59,22 +64,69 @@ local function restore_sending()
 end
 
 local function begin_run(mode)
+    hj.lock()
     local instance = hj.random()
-    C.tx(function()
-        hj.lock()
+    local previous = C.tx(function()
+        local snapshot = state()
         restore_sending()
         hj.sql([[
             UPDATE service_state SET instance = ?, mode = ?, heartbeat = ?, stop_requested = 0 WHERE id = 1
         ]], instance, mode, hj.now())
+        return snapshot
     end)
-    return { instance = instance, mode = mode, last_heartbeat = hj.now() }
+    return {
+        instance = instance, mode = mode, last_heartbeat = hj.now(), last_error = previous.last_error,
+        proof_cursor = previous.proof_cursor or "", ticks = 0, proof_checks = 0,
+    }
+end
+
+local function recover_dispatch(ctx)
+    if not ctx.dispatch_interrupted then return end
+    if C.one("SELECT 1 FROM outbox WHERE state = 'sending' LIMIT 1") then
+        C.tx(restore_sending)
+    end
+    ctx.dispatch_interrupted = false
+end
+
+local function remember_error(ctx, err)
+    if err and (err ~= busy or not ctx.pending_error) then ctx.pending_error = err end
+end
+
+local function save_progress(ctx, now, closing)
+    local schedule = closing and [[
+        UPDATE service_state SET heartbeat = ?, last_error = COALESCE(?, last_error),
+            proof_cursor = ?, ticks = ticks + ?, proof_checks = proof_checks + ?,
+            instance = NULL, mode = NULL, stop_requested = 0
+        WHERE id = 1 AND instance = ?
+    ]] or [[
+        UPDATE service_state SET heartbeat = ?, last_error = COALESCE(?, last_error),
+            proof_cursor = ?, ticks = ticks + ?, proof_checks = proof_checks + ?
+        WHERE id = 1 AND instance = ?
+    ]]
+    local ok, result, changed = pcall(hj.sql, schedule, now, ctx.pending_error, ctx.proof_cursor,
+        ctx.ticks, ctx.proof_checks, ctx.instance)
+    if not ok then
+        if result == busy then return false end
+        error(result, 0)
+    end
+    C.need(changed == 1, "service_instance_lost")
+    ctx.last_error = ctx.pending_error or ctx.last_error
+    ctx.pending_error = nil
+    ctx.last_heartbeat = now
+    ctx.ticks = 0
+    ctx.proof_checks = 0
+    return true
 end
 
 local function finish_run(ctx)
-    hj.sql([[
-        UPDATE service_state SET instance = NULL, mode = NULL, heartbeat = ?, stop_requested = 0
-        WHERE id = 1 AND instance = ?
-    ]], hj.now(), ctx.instance)
+    -- Keep the instance lock through cleanup and only retry the local metadata write.
+    for attempt = 1, close_attempts do
+        local recovered, err = pcall(recover_dispatch, ctx)
+        if not recovered and err ~= busy then error(err, 0) end
+        if recovered and save_progress(ctx, hj.now(), true) then return end
+        if attempt < close_attempts and not hj.stopping() then hj.sleep(close_retry_ms) end
+    end
+    error(busy, 0)
 end
 
 local function stopping(ctx)
@@ -91,11 +143,16 @@ local function locked()
 end
 
 function S.stop()
-    return C.tx(function()
-        if not state().mode or not locked() then return { requested = false } end
-        hj.sql("UPDATE service_state SET stop_requested = 1 WHERE id = 1")
-        return { requested = true }
-    end)
+    local observed = state()
+    if not observed.mode or not locked() then return { requested = false } end
+    if observed.stop_requested == 1 then return { requested = true } end
+    local _, changed = hj.sql([[
+        UPDATE service_state SET stop_requested = 1
+        WHERE id = 1 AND instance = ? AND stop_requested = 0
+    ]], observed.instance)
+    if changed == 1 then return { requested = true } end
+    local current = state()
+    return { requested = current.instance == observed.instance and current.stop_requested == 1 }
 end
 
 function S.health()
@@ -125,13 +182,42 @@ end
 local function refresh(cfg)
     local attempt = hj.random()
     hj.sql("UPDATE service_state SET roster_attempt = ? WHERE id = 1", attempt)
-    local rows = X.discover(cfg)
-    C.tx(function()
+    local rows = cfg.cli ~= "" and X.discover(cfg) or hj.array()
+    local count = C.tx(function()
         C.need(state().roster_attempt == attempt, "roster_refresh_raced")
-        R.replace(rows)
+        local combined = B.list(rows)
+        R.replace(combined)
         hj.sql("UPDATE service_state SET roster_applied = ?, roster_updated = ? WHERE id = 1", attempt, hj.now())
+        return #combined
     end)
-    return attempt, #rows
+    return attempt, count
+end
+
+local function annotate_mail_status(mail, endpoint)
+    if endpoint then
+        mail.target_platform = endpoint.platform
+        mail.target_kind = endpoint.kind
+        mail.wake_source = endpoint.kind == "mcp" and "mcp_pull_queue" or "station_queue"
+        if mail.state == "acknowledged" then
+            mail.receipt_source = endpoint.kind == "mcp" and "mcp_response" or "station_client"
+        end
+    else
+        mail.target_platform = "codex"
+        mail.wake_source = "codex_queue"
+        if mail.state == "acknowledged" then mail.receipt_source = "codex_turn" end
+    end
+    return mail
+end
+
+function S.mail_status(mail)
+    local target = C.one("SELECT to_thread FROM mail WHERE ref = ?", mail.ref)
+    return annotate_mail_status(mail, target and B.info(target.to_thread))
+end
+
+function S.inbox_status(result)
+    local endpoint = B.info(C.caller())
+    for _, mail in ipairs(result.messages) do annotate_mail_status(mail, endpoint) end
+    return result
 end
 
 function S.discover(cfg)
@@ -180,12 +266,49 @@ local function collect_proofs()
     return jobs
 end
 
+local function mark_bridge_readiness(jobs)
+    if #jobs == 0 then return end
+    local pending = {}
+    for i, job in ipairs(jobs) do
+        local proof = job.proof
+        pending[i] = {proof.thread_id, proof.ref, proof_types[proof.kind].issued}
+    end
+    -- Readiness is only a scheduling hint. The bridge revalidates the current challenge.
+    for _, row in ipairs(hj.sql([[
+        WITH pending AS (
+            SELECT key + 1 AS slot, json_extract(value, '$[0]') AS target,
+                   json_extract(value, '$[1]') AS ref, json_extract(value, '$[2]') AS issue_kind
+            FROM json_each(?)
+        )
+        SELECT p.slot, endpoint.thread_id AS bridge_target, receipt.issued_event
+        FROM pending p
+        LEFT JOIN bridge_endpoints endpoint ON endpoint.thread_id = p.target
+        LEFT JOIN audit issued ON issued.id = CASE WHEN endpoint.thread_id IS NOT NULL THEN (
+            SELECT id FROM audit WHERE ref = p.ref AND kind = p.issue_kind ORDER BY id DESC LIMIT 1
+        ) END
+        LEFT JOIN bridge_receipts receipt ON receipt.issued_event = issued.id
+            AND receipt.thread_id = endpoint.thread_id
+            AND receipt.recorded_at >= issued.at AND receipt.recorded_at <= ?
+    ]], hj.json(pending), hj.now())) do
+        local job = jobs[row.slot]
+        job.bridge_target = row.bridge_target
+        job.receipt_event = row.issued_event
+    end
+end
+
 local function check_proof(cfg, job)
     local p = job.proof
     local issue = C.one("SELECT at FROM audit WHERE ref = ? AND kind = ? ORDER BY id DESC LIMIT 1",
         p.ref, proof_types[p.kind].issued)
     C.need(issue and math.type(issue.at) == "integer" and issue.at > 0, "proof_issue_missing")
-    local evidence = X.prove(cfg, p.thread_id, p.final, p.notice, issue.at)
+    local endpoint = B.info(p.thread_id)
+    local evidence
+    if endpoint then
+        evidence = B.prove(p.thread_id, p.final, p.notice, issue.at)
+        C.need(not evidence or evidence.source == endpoint.kind, "proof_source_mismatch")
+    elseif cfg.cli ~= "" then
+        evidence = X.prove(cfg, p.thread_id, p.final, p.notice, issue.at)
+    end
     return evidence and job.module.commit(p, evidence)
 end
 
@@ -195,6 +318,13 @@ end
 
 local function next_retry(previous, initial, limit)
     return { at = hj.now(), delay = previous and math.min(previous.delay * 2, limit) or initial }
+end
+
+local function proof_ready(cfg, job, previous)
+    local now = hj.now()
+    if not job.bridge_target then return cfg.cli ~= "" and due(previous, now) end
+    return job.receipt_event ~= nil and (not previous or previous.receipt_event ~= job.receipt_event
+        or due(previous, now))
 end
 
 local function process_proofs(cfg, ctx, outcome)
@@ -209,8 +339,9 @@ local function process_proofs(cfg, ctx, outcome)
         ctx.proof_retry = retry
     end
     if #jobs == 0 then return end
+    mark_bridge_readiness(jobs)
     local first = 1
-    local cursor = state().proof_cursor or ""
+    local cursor = ctx.proof_cursor
     for i, job in ipairs(jobs) do
         if job.key > cursor then
             first = i
@@ -221,18 +352,25 @@ local function process_proofs(cfg, ctx, outcome)
         if outcome.proof_checks == proof_batch then break end
         local job = jobs[((first + offset - 1) % #jobs) + 1]
         local previous = retry[job.key]
-        if due(previous, hj.now()) then
+        if proof_ready(cfg, job, previous) then
             if stopping(ctx) then break end
             local ok, committed = pcall(check_proof, cfg, job)
+            if not ok and committed == busy then error(busy, 0) end
             if not ok then outcome.last_error = outcome.last_error or C.errcode(committed, "proof_check_error") end
             if ctx.mode == "serve" and (not ok or not committed) then
-                local entry = next_retry(previous, proof_retry_initial, proof_retry_max)
+                local entry
+                if job.bridge_target then
+                    entry = {receipt_event = job.receipt_event, at = hj.now(), delay = proof_retry_initial}
+                else
+                    entry = next_retry(previous, proof_retry_initial, proof_retry_max)
+                end
                 entry.final = job.proof.final
                 retry[job.key] = entry
             else
                 retry[job.key] = nil
             end
-            hj.sql("UPDATE service_state SET proof_cursor = ?, proof_checks = proof_checks + 1 WHERE id = 1", job.key)
+            ctx.proof_cursor = job.key
+            ctx.proof_checks = ctx.proof_checks + 1
             outcome.proof_checks = outcome.proof_checks + 1
         end
     end
@@ -245,7 +383,7 @@ local function transition(ref, from, to, queue_id)
     return changed == 1
 end
 
-local function claim(ref, roster_attempt, decision)
+local function claim(ref, managed, roster_attempt, decision)
     return C.tx(function()
         local snapshot = state()
         local row = C.one("SELECT * FROM outbox WHERE ref = ? AND state IN ('queued_local', 'held')", ref)
@@ -259,9 +397,13 @@ local function claim(ref, roster_attempt, decision)
             transition(ref, row.state, "held")
             return nil
         end
-        C.need(snapshot.roster_applied == roster_attempt and snapshot.roster_attempt == roster_attempt,
-            "roster_refresh_raced")
-        if not R.present(row.target) then
+        local endpoint = B.info(row.target)
+        C.need(managed == (endpoint ~= nil), "wake_source_mismatch")
+        if not endpoint then
+            C.need(snapshot.roster_applied == roster_attempt and snapshot.roster_attempt == roster_attempt,
+                "roster_refresh_raced")
+        end
+        if (endpoint and not endpoint.online) or (not endpoint and not R.present(row.target)) then
             transition(ref, row.state, "held")
             return nil
         end
@@ -281,9 +423,16 @@ function S.policy(kind, age, attempts)
     return decision
 end
 
-local function wake(cfg, row)
+local function wake(cfg, row, managed)
     local text = "HJPOST/1 " .. notices[row.kind] .. " " .. C.ref(row.ref)
-    local ok, result, queue_id = pcall(hj.queue, cfg.cli, C.uuid(row.target), text)
+    local target = C.uuid(row.target)
+    local ok, result, queue_id
+    if managed then
+        ok, result, queue_id = pcall(B.queue, target, text)
+    else
+        ok, result, queue_id = pcall(hj.queue, cfg.cli, target, text)
+    end
+    if not ok and result == busy then error(busy, 0) end
     local to = "unknown"
     if ok and result == "accepted" and C.is_uuid(queue_id) then
         to = "accepted"
@@ -293,6 +442,7 @@ local function wake(cfg, row)
     C.tx(function()
         transition(row.ref, "sending", to, to == "accepted" and queue_id or nil)
     end)
+    if not ok then return C.errcode(result, "wake_failed") end
 end
 
 local function refresh_with_backoff(cfg, ctx, pending)
@@ -301,6 +451,7 @@ local function refresh_with_backoff(cfg, ctx, pending)
         and (not pending or previous.during_delivery) then return nil end
     local ok, result = pcall(refresh, cfg)
     if not ok then
+        if result == busy then error(busy, 0) end
         local entry = next_retry(previous, roster_retry_initial, roster_retry_max)
         entry.during_delivery = pending
         ctx.roster_retry = entry
@@ -310,89 +461,120 @@ local function refresh_with_backoff(cfg, ctx, pending)
     return { attempt = result, at = hj.now() }
 end
 
-local function process_wakes(cfg, ctx, outcome)
+local function queued_wakes(ctx, managed)
     local now = hj.now()
-    local pending = hj.sql([[
-        SELECT ref, kind, created FROM outbox
-        WHERE state = 'queued_local' OR (state = 'held' AND (updated <= ? OR updated > ?))
-        ORDER BY (state = 'held'), updated, ref LIMIT ?
-    ]], ctx.mode == "tick" and now or now - held_interval, now, wake_batch)
-    if #pending == 0 then
-        local updated = state().roster_updated
-        if not stopping(ctx) and (not updated or now < updated or now - updated >= roster_interval) then
-            refresh_with_backoff(cfg, ctx, false)
-        end
-        return
-    end
+    return hj.sql([[
+        SELECT o.ref, o.kind, o.created FROM outbox o LEFT JOIN managed_hosts h ON o.target = h.thread_id
+        WHERE (o.state = 'queued_local' OR (o.state = 'held' AND (o.updated <= ? OR o.updated > ?)))
+            AND COALESCE(h.kind IN ('station', 'mcp'), 0) = ?
+        ORDER BY (o.state = 'held'), o.updated, o.ref LIMIT ?
+    ]], ctx.mode == "tick" and now or now - held_interval, now, managed, wake_batch)
+end
 
+local function process_wake_batch(cfg, ctx, outcome, pending, managed)
     local snapshot
     for _, candidate in ipairs(pending) do
         if stopping(ctx) then break end
-        now = hj.now()
+        local now = hj.now()
         local decision, err = S.policy(candidate.kind, math.max(0, now - candidate.created), 0)
-        if decision == "notify" and (not snapshot or now < snapshot.at or now - snapshot.at >= snapshot_window) then
+        if not managed and decision == "notify"
+            and (not snapshot or now < snapshot.at or now - snapshot.at >= snapshot_window) then
             snapshot = refresh_with_backoff(cfg, ctx, true)
             if not snapshot then return end
         end
         if stopping(ctx) then break end
-        local row = claim(candidate.ref, snapshot and snapshot.attempt, decision)
+        ctx.dispatch_interrupted = true
+        local row = claim(candidate.ref, managed, snapshot and snapshot.attempt, decision)
         if row then
-            wake(cfg, row)
+            local wake_error = wake(cfg, row, managed)
+            outcome.last_error = outcome.last_error or wake_error
             outcome.wake_attempts = outcome.wake_attempts + 1
         end
+        ctx.dispatch_interrupted = false
         outcome.last_error = outcome.last_error or err
+    end
+end
+
+local function process_wakes(cfg, ctx, outcome)
+    local managed = queued_wakes(ctx, true)
+    local native = cfg.cli ~= "" and queued_wakes(ctx, false) or hj.array()
+    process_wake_batch(cfg, ctx, outcome, managed, true)
+    process_wake_batch(cfg, ctx, outcome, native, false)
+    if #native == 0 and not stopping(ctx) then
+        local updated, now = state().roster_updated, hj.now()
+        if not updated or now < updated or now - updated >= roster_interval then
+            refresh_with_backoff(cfg, ctx, false)
+        end
     end
 end
 
 local function step(cfg, ctx)
     local outcome = { proof_checks = 0, wake_attempts = 0 }
     local ok, err = pcall(function()
+        recover_dispatch(ctx)
         process_proofs(cfg, ctx, outcome)
         process_wakes(cfg, ctx, outcome)
     end)
     if not ok then outcome.last_error = outcome.last_error or C.errcode(err, "service_step_error") end
+    ctx.ticks = ctx.ticks + 1
+    remember_error(ctx, outcome.last_error)
+    -- One contended write ends this pass. Do not queue another writer wait for metrics.
+    if not ok and err == busy then return outcome end
     local now = hj.now()
-    if ctx.mode == "tick" or ctx.last_error ~= outcome.last_error or now < ctx.last_heartbeat
+    if ctx.mode == "tick" or ctx.proof_checks > 0
+        or (ctx.pending_error and ctx.last_error ~= ctx.pending_error) or now < ctx.last_heartbeat
         or now - ctx.last_heartbeat >= heartbeat_interval then
-        hj.sql([[
-            UPDATE service_state SET heartbeat = ?, last_error = COALESCE(?, last_error), ticks = ticks + ? WHERE id = 1
-        ]], now, outcome.last_error, (ctx.unreported_ticks or 0) + 1)
-        ctx.last_heartbeat = now
-        ctx.last_error = outcome.last_error
-        ctx.unreported_ticks = 0
-    else
-        ctx.unreported_ticks = (ctx.unreported_ticks or 0) + 1
+        if not save_progress(ctx, now, false) then
+            remember_error(ctx, busy)
+            outcome.last_error = outcome.last_error or busy
+        end
     end
     return outcome
+end
+
+local function close_run(ctx, err)
+    if err then remember_error(ctx, C.errcode(err, "service_step_error")) end
+    local closed, close_error = pcall(finish_run, ctx)
+    if err then error(err, 0) end
+    if not closed then error(close_error, 0) end
 end
 
 function S.tick(cfg)
     local ctx = begin_run("tick")
     local ok, result = pcall(step, cfg, ctx)
-    finish_run(ctx)
-    if not ok then error(result, 0) end
-    if result.last_error then error(result.last_error, 0) end
+    close_run(ctx, ok and result.last_error or (not ok and result or nil))
     return result
+end
+
+local function serve_pass(cfg, ctx, interval)
+    if stopping(ctx) then return true end
+    step(cfg, ctx)
+    local remaining = interval
+    while remaining > 0 do
+        if stopping(ctx) then return true end
+        local delay = math.min(remaining, 250)
+        hj.sleep(delay)
+        remaining = remaining - delay
+    end
+    return false
 end
 
 function S.serve(cfg, interval)
     local ctx = begin_run("serve")
     local ok, err = pcall(function()
-        while not stopping(ctx) do
-            step(cfg, ctx)
-            local remaining = interval
-            while remaining > 0 and not stopping(ctx) do
-                local delay = math.min(remaining, 250)
-                hj.sleep(delay)
-                remaining = remaining - delay
+        while not hj.stopping() do
+            local passed, result = pcall(serve_pass, cfg, ctx, interval)
+            if passed then
+                if result then break end
+            elseif result == busy then
+                remember_error(ctx, result)
+                if not hj.stopping() then hj.sleep(math.min(interval, 250)) end
+            else
+                error(result, 0)
             end
         end
     end)
-    if ctx.unreported_ticks and ctx.unreported_ticks > 0 then
-        hj.sql("UPDATE service_state SET ticks = ticks + ? WHERE id = 1", ctx.unreported_ticks)
-    end
-    finish_run(ctx)
-    if not ok then error(err, 0) end
+    close_run(ctx, not ok and err or nil)
     return { stopped = true }
 end
 

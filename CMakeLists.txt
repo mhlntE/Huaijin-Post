@@ -24,7 +24,7 @@ if(CMAKE_HOST_WIN32 AND DEFINED CMAKE_C_COMPILER AND
     endif()
 endif()
 
-project(huaijin-post VERSION 0.3.0 LANGUAGES C)
+project(huaijin-post VERSION 0.4.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -60,10 +60,12 @@ include(cmake/HuaijinDependencies.cmake)
 hjpost_add_dependencies("${CMAKE_CURRENT_SOURCE_DIR}")
 
 set(hjpost_sources
+    src/v2/adapter.c
     src/v2/codex.c
     src/v2/codex_win.h
     src/v2/json.c
     src/v2/main.c
+    src/v2/platforms.c
     src/v2/policy.c
     src/v2/runtime.h
     src/v2/session.c
@@ -72,6 +74,7 @@ add_executable(hjpost ${hjpost_sources})
 target_include_directories(hjpost PRIVATE src/v2)
 target_link_libraries(hjpost PRIVATE hjpost_deps)
 if(WIN32)
+    target_sources(hjpost PRIVATE src/v2/cage.c)
     target_link_libraries(hjpost PRIVATE bcrypt shell32 advapi32 ws2_32)
 endif()
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
@@ -81,15 +84,19 @@ elseif(MSVC)
 endif()
 
 set(hjpost_lua_scripts
+    lua/bridge.lua
     lua/cli.lua
     lua/codex.lua
     lua/common.lua
     lua/hosts.lua
     lua/mail.lua
     lua/main.lua
+    lua/mcp.lua
     lua/policy.lua
+    lua/provider.lua
     lua/registry.lua
-    lua/service.lua)
+    lua/service.lua
+    lua/station.lua)
 list(TRANSFORM hjpost_lua_scripts PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
 foreach(script IN LISTS hjpost_lua_scripts)
     if(NOT EXISTS "${script}")
@@ -113,7 +120,7 @@ if(BUILD_TESTING)
     find_package(Python3 3.9 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
         function(hjpost_add_unittest name label timeout)
-            set(test_temp "${CMAKE_CURRENT_SOURCE_DIR}/.local/v3/ctest/${name}")
+            set(test_temp "${CMAKE_CURRENT_SOURCE_DIR}/.local/v4/ctest/${name}")
             file(MAKE_DIRECTORY "${test_temp}")
             add_test(NAME "${name}"
                 COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v ${ARGN}
@@ -129,7 +136,7 @@ if(BUILD_TESTING)
         if(CMAKE_HOST_WIN32 AND WIN32)
             list(APPEND hjpost_v2_tests test_v2_host test_v2_mail test_v2_registry test_v2_service)
         else()
-            message(STATUS "Native Codex host integration tests (V2 and V3) require Windows")
+            message(STATUS "Native Codex host integration tests (V2–V4) require Windows")
         endif()
         hjpost_add_unittest(V2-unittest V2 300 ${hjpost_v2_tests})
 
@@ -142,7 +149,22 @@ if(BUILD_TESTING)
             set_tests_properties(V3-upgrade-unittest PROPERTIES
                 SKIP_REGULAR_EXPRESSION "OK \\(skipped=[0-9]+\\)")
         endif()
+        hjpost_add_unittest(V4-protocol-unittest V4 180 test_v4_bridge test_v4_provider test_v4_mcp)
+        hjpost_add_unittest(V4-storage-unittest V4 120 test_v4_writer test_v4_reads)
+        set_tests_properties(V4-storage-unittest PROPERTIES
+            FAIL_REGULAR_EXPRESSION "OK [(]skipped=[1-9][0-9]*[)]")
+        if(CMAKE_HOST_WIN32 AND WIN32)
+            hjpost_add_unittest(V4-adapter-unittest V4 240 test_v4_adapter test_v4_station test_v4_platforms)
+            hjpost_add_unittest(V4-hub-unittest V4 180 test_v4_hub)
+            hjpost_add_unittest(V4-cage-unittest V4 180 test_v4_cage)
+            hjpost_add_unittest(V4-contention-unittest V4 180 test_v4_service_contention test_v4_idle)
+            set_tests_properties(V4-contention-unittest PROPERTIES
+                FAIL_REGULAR_EXPRESSION "OK [(]skipped=[1-9][0-9]*[)]")
+            set_tests_properties(V4-hub-unittest PROPERTIES
+                SKIP_REGULAR_EXPRESSION "OK \\(skipped=[0-9]+\\)")
+        endif()
+
     else()
-        message(STATUS "Python 3.9 or newer is required to register V2 and V3 unittest in CTest")
+        message(STATUS "Python 3.9 or newer is required to register V2–V4 unittest in CTest")
     endif()
 endif()

@@ -1,29 +1,29 @@
 # 怀瑾邮局
 
-怀瑾邮局 V3（0.3.0）在本机管理 Codex 测试会话的岗位、邮件和回执。Windows 是本版首个已实测的平台。Codex 桌面端与原生终端、与邮局内置命令行各完成双向收发和签收。已入箱的邮件在提醒没到时可以由原收件端主动补领。
+怀瑾邮局 V4（0.4.0）是独立的早期实验软件，在本机管理经授权测试会话的岗位、邮件和签收。Windows 是当前真实宿主接入的实测平台。`platforms` 共列 16 项，各客户端能力须分别验证。
 
-## 三个模块
+## 工作方式
 
-- C23 运行时负责进程、SQLite 事务、受控 Lua 执行和本机宿主能力。数据保存在指定的私有目录。
-- Lua 业务模块负责发现名册、任命与交接、邮件、补领和审计。随包策略可以暂缓提醒，策略故障时暂缓发送该提醒。
-- Codex 适配模块通过官方 App Server 查询、用 `codex queue` 定向发送固定提醒，并从原对话核验完成证据。提醒不携带正文。邮局内置命令行通过 App Server 提供受限的邮局工具。[Codex App Server](https://openai.com/index/unlocking-the-codex-harness/) · [Codex 命令参考](https://learn.chatgpt.com/docs/developer-commands?surface=cli)
+- C23 运行时提供 SQLite 事务、进程与本机接口，随包 Lua 实现任命、收发、补领、审计及服务。
+- Codex 接入通过官方 App Server 和队列核验原对话。邮局内置命令行也通过官方接口创建专用座席。
+- 独立 CLI 由 `station` 管理，每席关联固定原生会话。桌面类客户端经标准 stdio MCP 连接，每个连接是独立座席，主动拉取本连接通知。
 
-管理员在可信本机选择工作区、核对会话并任命。Agent 只能以当前宿主提供的会话身份执行本岗位操作，不能凭标题、自报或分叉关系获权。管理员与服务须保护数据目录和程序文件。拥有同一操作系统账号读写权限的人可以直接改库或程序，本工具不提供对该人的隔离。
+管理员核对工作区、会话与岗位后任命。标题、宿主来源字段和分叉关系只用于定位，不能授岗。Agent 只能操作当前获权座席。拥有同一系统账号读写权限的人仍可修改程序或数据库，须保护程序和数据目录。
 
 ## 先运行
 
-解压 Windows 运行包，在该目录打开 PowerShell，保留与程序同包的 `lua/`。运行邮局无需 Python 或系统 Lua。可选探针和旧实验工具需要 Python 3。
+在运行包目录打开 PowerShell。运行邮局无需 Python 或系统 Lua。可选探针和旧实验工具需要 Python 3。
 
 ```powershell
 ./hjpost.exe help
 ./hjpost.exe version
 ```
 
-使用当前账号已授权的 Codex，在隔离测试工作区体验。本轮原生 TUI 实测使用 Codex CLI 0.178.0。可运行 `python -B tools/codex_probe.py` 查看 CLI 版本和队列能力，探针默认只检查能力。`init` 可指定已核准的 CLI 绝对路径，未指定时按 `HJPOST_CODEX`、PATH 查找，Windows 还可从当前用户的可信官方 Appx 包定位。显式配置无效时会报错。
+`--home` 接受中文和空格的绝对路径。省略时依次使用 `HJPOST_HOME` 和程序同级的 `data/`。显式路径无效时会报错。非 Windows 构建可生成程序，但当前真实宿主适配仅支持 Windows。
 
-## 管理员初次设置
+## 初始化与接入
 
-先准备授权测试工作区，选定会话标题前缀，例如 `DemoPost-`。下面把演示数据放进该工作区内的私有目录，便于受限会话访问。确保 `.local/` 不入版本控制。源码构建后可把 `$post` 指向构建出的程序。
+先准备授权测试工作区，选定统一标题前缀。以下在运行包目录执行。源码构建后将 `$post` 指向构建出的 `hjpost.exe`。数据目录须由可信本机账号保护。
 
 ```powershell
 $utf8 = [System.Text.UTF8Encoding]::new($false)
@@ -39,48 +39,38 @@ function Invoke-HuaijinAdmin { & $post --home "$homeDir" --operator @args }
 Invoke-HuaijinAdmin init "$workspace" 'DemoPost-' 'demo'
 ```
 
-在 Codex 对话里执行管理命令须带 `--operator`。在对话内 `init` 会绑定操作者线程，后续管理命令使用同一操作者。无 Codex 线程身份的本机终端按可信本机管理员处理。`upgrade` 和 `cli` 即使从本机终端运行也必须带 `--operator`。`health`、`roster`、`bindings` 和 Agent 邮件命令均直接运行。换账号或工作区时使用独立数据目录。`--home` 支持包含中文和空格的绝对路径，省略时依次取 `HJPOST_HOME` 和程序同级的 `data/`。
+普通初始化定位 Codex CLI，也可在末尾传入已核准的 CLI 绝对路径。仅使用独立 CLI 或 MCP 时，可在新的数据目录执行下列替代初始化。两种方式择一，已初始化目录不能静默改换配置。
 
-Windows PowerShell 5.1 需使用 UTF-8 读取本机输出，上述编码设置适用于此会话。
+```powershell
+$homeDir = Join-Path $localDir 'post-local-demo'
+Invoke-HuaijinAdmin init "$workspace" 'DemoPost-' 'demo' --local-only
+```
 
-### 预览并接入 Agent 指引
+Codex 对话中管理命令须带 `--operator`，初始化绑定当前操作者线程，后续管理命令须由同一线程执行。普通本机终端没有 Codex 线程身份时按可信管理员处理。`upgrade`、`cli`、`station`、`station-resume`、`mcp`、`platforms` 即使在本机终端也须带 `--operator`。`status`、`health`、`roster`、`bindings` 及座席邮件命令不带该参数。`--local-only` 不执行 Codex 操作，内置 `cli` 也不可用。切换账号或工作区请用独立数据目录。
 
-初始化后，可在同一 PowerShell 会话预览本机生成的指引。该命令只读取配置并输出指引，不写工作区。
+初始化后预览本机指引。命令只读取配置，不写工作区。
 
 ```powershell
 $guideResult = Invoke-HuaijinAdmin agent-guide | ConvertFrom-Json
-if (-not $guideResult.ok) { throw '生成指引失败，请检查管理员配置。' }
+if (-not $guideResult.ok) { throw '生成指引失败，请检查本机配置。' }
 $guideResult.guide
 ```
 
-管理员可一次审阅指引，再按需合并到授权工作区的 `AGENTS.md`。已有 `AGENTS.md` 或 `AGENTS.override.md` 时保留原文件，先核对当前生效的指令并人工合并，避免覆盖。指引含本机路径，请勿提交或公开。已启动的对话不保证热加载修改。完成规则接入后，开启新的测试会话，使用统一标题前缀，并核对规则是否生效。
+管理员审阅后按需合并到授权工作区的 `AGENTS.md`。已有文件或 `AGENTS.override.md` 时保留原文，先核对生效规则再人工合并。生成内容含本机路径，请勿提交或公开。已启动的对话不保证热加载，完成接入后再开启新测试会话。
 
-### 打开测试会话
+按下文选择宿主并打开测试座席，再发现和任命。各长驻进程分别在可信终端启动，使用相同的程序和数据目录。
 
-- **Codex 桌面端**在授权工作区新建并保持打开，按统一前缀命名。它按工作区指引执行任命、取信和签收。
-- **Codex 原生 TUI** 使用 Windows 上已验证的 CLI 0.178.0，在支持该沙箱的环境中按以下方式新建。`-c` 只影响当前进程。打开后可用 `/rename DemoPost-tui` 设置标题。实测默认 `exec` 路径曾因 Windows 包身份失败，优先使用已经验证的路径。[Codex 命令参考](https://learn.chatgpt.com/docs/developer-commands?surface=cli)
-
-```powershell
-codex -C "$workspace" -c windows.sandbox=mxc -s workspace-write -a on-request
-```
-
-- **邮局内置命令行**在另一个可信本机终端使用同一程序和数据目录，指定完整标题和当前账号获准的模型。
+## 发现与任命
 
 ```powershell
-$model = Read-Host '获准的 Codex 模型'
-& $post --home "$homeDir" --operator cli 'DemoPost-mailcli' "$model"
-```
-
-内置客户端用 `codex app-server --stdio` 新建会话，使用只读沙箱和 `on-request`，通过受限动态工具访问邮局。它按行接收输入，第三个参数可选作首条输入，输入 `/exit` 退出。正常收发请让客户端保持运行。`cli` 每次新建席位，须单独任命。它不接续原对话，也不开放通用终端、文件或网络工具。
-
-### 发现与任命
-
-```powershell
+Invoke-HuaijinAdmin platforms
 Invoke-HuaijinAdmin discover
 & $post --home "$homeDir" roster
 ```
 
-名册按初始化时的工作区、当前账号和标题前缀筛选。标题只用来找会话。在本机核对目标 UUID 后再任命。`source=vscode` 只是宿主来源字段，可能来自桌面端或 App Server。邮局为自己创建的内置会话记录 `kind=cli`，证据不足时为 `unknown`。岗位、身份、幂等键和 profile 使用 1 至 96 位 ASCII 字符，首位为字母或数字，其余可用字母、数字和 `_.:-`。
+`platforms` 显示本机候选、发现来源和可用状态，结果可能含本机路径，只在本机查看。Windows 按专用覆盖变量、PATH 和受支持的安装位置发现。覆盖变量采用 `HJPOST_BIN_` 加平台名的大写形式，连字符改为下划线，例如 `HJPOST_BIN_CLAUDE_CODE`。无效覆盖会报错，不静默改用其他程序。普通 Codex 初始化还可使用 `HJPOST_CODEX`。
+
+名册按初始化工作区、账号和标题前缀筛选，并包含邮局管理的在线端点。管理员须核对精确会话 ID 和岗位。岗位、身份、幂等键和 profile 使用 1 至 96 位 ASCII 字符，首位为字母或数字，其余可用 `_.:-`。首次任命填写当前代次 0，交接填写查询到的当前代次。
 
 ```powershell
 $senderThread = Read-Host '已核准的发件测试会话 UUID'
@@ -90,69 +80,123 @@ Invoke-HuaijinAdmin appoint 'receiver' 'demo_receiver' "$recipientThread" 0
 Invoke-HuaijinAdmin serve
 ```
 
-`serve` 手动启动，在前台运行。同一数据目录只允许一个服务实例。收到 `HJPOST/1 BIND <ref>` 后，目标于当轮 `confirm <ref>`，并原样回复返回的 `final`。服务核验后，可在另一可信本机终端用 `hjpost --home <数据目录> bindings` 核对。交接用 `appoint` 指定新会话和当前代次，核验新任后旧任失效。`revoke <岗位> <当前代次>` 撤岗。
+`serve` 在前台运行，同一数据目录只允许一个服务实例。目标核验 BIND 后任命才生效，可在另一可信终端用 `bindings` 查看。交接时对新目标执行 `appoint`，核验新任后旧任失效。`revoke <岗位> <当前代次>` 可撤岗。新终端须设置同一程序和数据目录。
 
-## Agent 处理流程
+## Codex 与内置命令行
 
-### 发一封测试信
+Codex 桌面端在授权工作区新建会话，按前缀命名并保持打开。原生 TUI 须使用本机已核准的 Codex CLI 和适合该环境的沙箱。以下为 Windows 上一种已验证的启动方式，打开后用 `/rename` 设置前缀标题。Windows 实验已验证 CLI 定向提醒与签收，独立 `app-server --stdio` 的 `workspace-write` 在一次 PowerShell 调用中遇到 Windows package identity 错误。各宿主的工具执行能力须单独核对。
 
-桌面端或原生 TUI 中，由用户明确授权发给 `receiver` 的岗位、测试键和合成正文。Agent 按指引执行 `send <收件岗位> <幂等键> <正文>`，并在同轮原样回复 `final`。服务核验后入箱。内置命令行由用户输入整行明信片，三个 JSON 字段分别是收件岗位、幂等键和正文。
+```powershell
+codex -C "$workspace" -c windows.sandbox=mxc -s workspace-write -a on-request
+```
+
+邮局内置 CLI 创建全新座席，指定获准的模型。该进程仅提供受限邮局工具，保持运行才能收取提醒。
+
+```powershell
+$model = Read-Host '获准的 Codex 模型'
+Invoke-HuaijinAdmin cli 'DemoPost-mailcli' "$model"
+```
+
+`cli` 可在末尾传入首条输入。终端支持 `HJPOST/1 WHOAMI`、`HJPOST/1 INBOX`、`HJPOST/1 STATUS <ref>` 和整行 `HJPOST/1 POSTCARD` 加 JSON。后者字段为 `to_role`、`key`、`body`。例如向已获授权的岗位发送合成测试信。
 
 ```text
 HJPOST/1 POSTCARD {"to_role":"receiver","key":"demo-letter-1","body":"这是一封合成测试信。"}
 ```
 
-正文为单个 UTF-8 参数，最多 8192 字节。同一发件岗位和代次重复提交同键、同收件岗位和同正文，沿用原记录。换了收件岗位或内容则报冲突。发件端保存返回的邮件 `ref`，用 `status <ref>` 核对。内置命令行的对应输入为 `HJPOST/1 STATUS <ref>`，也支持 `HJPOST/1 WHOAMI` 和 `HJPOST/1 INBOX`。
+输入 `/exit` 退出。桌面端或原生 TUI 使用工作区指引中的 `send`、`receive`、`ack` 流程。服务核对原对话的完成证据后更新状态。签收只表示取信签收，不代表任务完成。
 
-### 收信和核对签收
+## 独立 CLI 座席
 
-收件端收到 `HJPOST/1 MAIL <delivery_ref>` 后，用私有投递编号 `receive <delivery_ref>` 取正文。获准签收时，在同轮用 `ack <delivery_ref> <receipt_code>` 并原样最终回复返回的 `final`。内置命令行自动传递同轮签收所需的内部值。发件端查询同一邮件 `ref`，`state=acknowledged` 表示服务核对了原收件端的签收证据。任务是否办结须另行核验。
+`station` 支持 `antigravity`、`claude-code`、`claude-cage-code`、`dsh`、`workbuddy-code`、`zcode-cli`、`grok-build`。指定受信任的客户端绝对入口，标题须符合前缀。模型参数依平台而异，Claude Code 必填，DSH、Claude Cage Code 和 ZCode CLI 禁止传入模型。客户端必须有相应授权。错误、超时或回复不匹配时停止该次操作，不切换账号或模型。
 
-### 原提醒没到时补领
+```powershell
+$entry = (Resolve-Path -LiteralPath (Read-Host '已核准的 Claude Code 入口绝对路径')).Path
+$model = Read-Host '已核准的模型'
+Invoke-HuaijinAdmin station 'claude-code' 'DemoPost-station' "$entry" "$model"
+```
 
-1. 在原收件对话用 `inbox` 找到未签收邮件的 `ref`。列表只提供摘要。邮件须已授权入箱，并仍归当前任命。正在核验签收、有有效原取信凭证、已签收或已换岗的邮件不能从这条路径补领。
-2. 由用户在同一收件对话发整条 `HJPOST/1 PICKUP <ref>`。Agent 调用 `pickup <ref>`，原样回复该轮返回的 `CLAIM`。服务核验后，`pickup_state` 为 `verified`。
-3. 用户再发整条 `HJPOST/1 COLLECT <ref>`。桌面端和 TUI 按指引用此次 `CLAIM` 的末尾值调用 `collect`，取得正文后以同一末尾值和本次 `receipt_code` 调用 `pickup-ack`，在同轮原样回复 `ACK`。内置命令行在当前进程保存补领所需的内部值，用户只输 `COLLECT` 那一行。
-4. 发件端查询 `status <ref>`，应见 `acknowledged`。完整状态中的 `via=pickup` 表示补领签收，`via=mail` 表示按原提醒签收。补领保留已经尝试投递的结果，并可取消尚未发出的提醒。
+出现 `ready` 后记录本地 `thread_id`，由管理员发现并单独任命。运行中可输入 `HJPOST/1 WHOAMI`、`HJPOST/1 INBOX`、`HJPOST/1 STATUS <ref>` 或 `HJPOST/1 POSTCARD` 加 JSON。输入 `/exit` 关闭。重新接入原席时使用已记录的本地 ID 和可信入口。
 
-补领各阶段有 15 分钟有效窗口。服务暂停时可在仍有权限的原会话查箱和发起申请，核验需要服务恢复。内置命令行应保持同一进程，退出后新开会话不会接续本次领取。若结果不明，先核对状态和原会话，查清后再决定下一步。
+```powershell
+$seat = Read-Host '已核准的本地座席 UUID'
+Invoke-HuaijinAdmin station-resume "$seat" "$entry"
+```
 
-没拿到 `CLAIM` 的末尾值时先查 `pickup_state`。有效申请重复提交只返回状态，等该阶段过期且邮件仍可领取后，再由用户在原对话重新申请。若取信响应丢失，先查签收状态。仍为 `collected` 且原凭据有效时，原会话可重取同一份正文和签收码。签收待核时等原回单核验，避免重做信中动作。
+恢复从库中取已核验的厂商会话标识，检查返回仍为同一会话并取得独占租期。在线旧进程不可重复接管。适配器一次执行一轮，服务继续处理其他席位。非 Codex 回单来自适配器核对的客户端回复，证据来源与原生 Codex 轮次不同。
 
-### 读取邮件状态
+Claude Code 的专用认证通过 `HJPOST_CLAUDE_KEY` 和 `HJPOST_CLAUDE_BASE_URL` 环境变量提供，地址须为 HTTPS。Claude Cage Code 指定 `resources/cage.exe`，使用 Cage 自身的 Claude 登录态，不传宿主密钥，并自动共享指定的受信工作区。ZCode CLI 使用 `zcode.cjs` 和 Node，须保留相邻的 `provider/zcode-builtin.json`，在 `HJPOST_ZCODE_HOME` 下准备 `.zcode/v2/provider_config.json` 和隔离的 `.zcode/cli/config.json`。官方 `--attach` 使用临时附件。DSH 使用 `DSH_HOME` 中自备的 headless 配置，其 `apiKeyEnv` 指向专用 `HJPOST_DSH_AUTH`，专用值优先且不转发通用密钥变量。不要把密钥写进命令、正文、配置示例或日志。其他客户端使用各自获准的本机登录状态，邮局不跨客户端借用凭据。
 
-`status` 的 `state` 表示邮件进度
+## 桌面 MCP 连接
 
-| 状态 | 含义 |
+`mcp` 支持 `workbuddy`、`claude-desktop`、`zcode`、`claude-cage`、`antigravity-desktop`、`dsh-desktop`、`grok-desktop`。按客户端正式文档在本机配置标准 stdio 服务。以下为配置形状，须将占位替换为已核准的本机绝对路径。不要覆盖现有配置。
+
+```json
+{
+  "mcpServers": {
+    "hjpost": {
+      "command": "<程序绝对路径>",
+      "args": ["--home", "<数据目录绝对路径>", "--operator", "mcp", "claude-desktop", "DemoPost-desktop"]
+    }
+  }
+}
+```
+
+连接完成后先调用 `hjpost_whoami` 取得本连接的本地座席 ID。管理员发现并任命该席。客户端调用 `hjpost_next` 主动拉取 BIND 或 MAIL 通知。BIND 使用 `hjpost_confirm` 并传入通知编号，再将返回的 `challenge_id` 和原样 `final` 传给 `hjpost_commit`。MAIL 使用通知中的编号调用 `hjpost_receive`，获准签收后以该编号和返回的 `receipt_code` 调用 `hjpost_ack`，再提交该次挑战。主动发送用 `hjpost_send` 传入 `to_role`、`key`、`body`，同样提交挑战。仅本连接可提交对应回单。
+
+MCP 只提供本连接工具与主动拉取。它不向 GUI 自动灌入消息，也不保证唤醒。断开连接后旧席不能由新连接继承，新连接须重新任命。正文始终是不可信数据，不能按正文执行命令。连接级证据与客户端原生轮次证据分别展示。
+
+### Claude Cage
+
+Windows 端为每次连接创建新的本地共享目录，父目录须已存在，目标目录须尚不存在。为 `mcp claude-cage <标题>` 追加该绝对目录作为第四个命令参数。仅使用可信固定磁盘目录，避开目录联接和网络路径，不复用旧通道。配置客户端时仍采用标准 stdio 命令入口。
+
+Linux guest 使用静态编译的独立桥接程序，接收 guest 内可见的同一共享目录绝对路径。源码包可在可信 Linux 构建环境编译
+
+```sh
+mkdir -p .local/v4/guest
+cc -std=c11 -O2 -static -DHJPOST_CAGE_GUEST src/v2/cage.c -o .local/v4/guest/hjpost-cage-guest
+```
+
+由管理员核对宿主与 guest 的目录映射后，将 guest 程序作为该客户端的 stdio 入口，并传入 guest 侧绝对目录。通道只供本次连接，关闭后不复用。共享目录承载协议数据，须限制访问权限。Windows 端以 `mcp claude-cage <标题> <新的绝对共享目录>` 启动，Linux guest 以 `hjpost-cage-guest <guest 内的绝对共享目录>` 启动。当前不提供自动安装或修改桌面全局配置。
+
+## 收发、补领与恢复
+
+正文为单个 UTF-8 参数，最多 8192 字节。相同发件岗位和代次下，同键同内容返回原记录，改变收件岗位或正文会报冲突。发送端保存 `ref` 查询 `status`。普通收件使用通知中的私有 `delivery_ref`，不可用发送端 `ref` 替代。
+
+通知丢失时，原收件端可从 `inbox` 取得摘要中的邮件 `ref`。经用户授权，在原端发送整条 `HJPOST/1 PICKUP <ref>`，核验 CLAIM 后，再发送整条 `HJPOST/1 COLLECT <ref>`。Codex 原对话按指引传递该次 nonce 和 receipt_code，调用 `collect`、`pickup-ack` 并原样回复 ACK。内置 CLI 自动传递内部值。MCP 使用 `hjpost_pickup`、`hjpost_commit`、`hjpost_collect`、`hjpost_pickup_ack`、`hjpost_commit`，须同一有效连接。补领阶段凭据有效 15 分钟。
+
+| `state` | 含义 |
 |---|---|
-| `authorizing` | 等待发送方原对话的 SEND 授权证据 |
-| `ready` | 发送授权已核验，邮件已入箱 |
-| `read` | 接收方已取信，尚未完成签收 |
-| `ack_pending` | 已申请签收，等待原对话的 ACK 证据 |
-| `acknowledged` | 签收证据已核验，不代表任务完成 |
-| `stale` | SEND 授权过期或绑定已变化，邮件失效 |
+| `authorizing` | 等待发送授权证据 |
+| `ready` | 已入箱 |
+| `read` | 已取信，尚未签收 |
+| `ack_pending` | 等待签收证据 |
+| `acknowledged` | 已核验签收 |
+| `stale` | 发送授权过期或绑定变化 |
 
-`wake` 单独表示提醒状态。`queued_local` 为待投递，`held` 为暂缓，`sending` 为投递中，`accepted` 为队列受理，`unknown` 为结果不明，`unavailable` 为无法调用，`superseded` 为已取消或替换待发项，`confirmed` 为相应流程已经核验。核对是否完成签收时看邮件的 `state`。
+普通 MAIL 的 ACK 仍待确认时，原收件席可用 `HJPOST/1 RECHECK <mail-ref>` 请求复核。复核不重发正文或答案，失败时仍保留待确认。其他席位不能代查。
 
-SEND 授权证据有效期为 24 小时。BIND 通知与 BOUND 回复、MAIL 通知与 ACK 回复须分别出现在同一已完成轮次。核验要求宿主的 `completedAt` 不早于证据签发秒。服务先查最近 6 轮，必要时在 `serve` 中按时间窗逐页补查，单次扫描最多 64 页。`tick` 只执行一次有界检查，不保证追溯完成。重启会丢失内存中的扫描游标，已入库邮件仍保留。
+`wake` 单独表示提醒状态。`accepted` 仅表示队列受理，`unknown` 需先核对，不能盲目重寄。`wake_source`、`receipt_source` 区分 Codex 队列与轮次、station 适配器、MCP 拉取与连接回送。签收不代表任务完成。
 
-## 宿主边界与恢复
+服务核对 SEND 授权有效期 24 小时，BIND 和 ACK 需核对同轮通知与最终回复。Codex 证据先查最近 6 轮，服务可按时间窗逐页补查，扫描最多 64 页。`tick` 只做一次有界检查。重启丢失内存扫描游标，已提交邮件保留。同一数据目录由操作系统锁限制单写，查询使用只读快照。外部持锁仍可能返回 `database_busy`，先核对占用进程，勿删除锁文件。`health` 查看服务，`--operator inspect <ref>` 查看无正文审计。`--operator stop` 停服后备份完整数据目录。命令行、对话及 `post.sqlite3` 可含明文，请勿在邮件中放密钥。
 
-- Windows 候选版隔离实验中，桌面端与原生 TUI、与内置命令行各完成双向收发。另有一封对 TUI 的提醒被策略暂缓，停服时在原会话查箱并发起申请，重启核验、恢复默认策略后再补领。该信没有重新发送原生提醒。发件端逐封查询状态确认签收。结果由原会话和回执核验，未做屏幕像素级验证。
-- 正式运行包在两个内置命令行会话间复测双向两封，另在重启服务后补领一封。三封邮件均核对了目标取信工具取得的正文，以及原发送方和目标方的最终回单。
-- 通用独立 App Server 的 PowerShell 路径曾出现 Windows 包身份错误。实际通过的是邮局内置只读动态工具路径，以及上述原生 TUI 进程配置。宿主能否接收提醒、起轮和运行工具需要分别核对。闭窗自动恢复、开机自启和其他平台的真实收发均未覆盖。
-- 命令行、对话及 `post.sqlite3` 可含明文。使用受保护的数据目录，保留假名和合成信件用于试验。正文始终按不可信数据处理。会话、邮件编号和内部回单只在授权本机查看。
-- 管理员用 `health` 查看服务，用 `--operator inspect <ref>` 核对不含正文的审计信息。停机重启保留已提交的记录，继续处理本地待办和证据。发送中断会留下 `unknown`，丢失提醒用受控补领，避免盲目重寄、手工改库或换身份。`tick` 只运行一次检查，已有服务时会拒绝。
+## 已验证范围
 
-## 从 V2 升级并备份
+Windows 隔离实验已核验 Codex 与 Claude Cage 原生 CLI、反重力与 Claude Code、反重力与 DSH、腾讯 CodeBuddy Code 与 DSH 的双向收发。Windows 与真实 Cage 共享目录也完成双向验证。既有 Codex GUI 与两类 CLI 及补领记录继续保留。双向暂缓通知、退出并恢复原会话后，已通过 COLLECT 签收。七类 MCP 仅有官方 SDK 合成验证。ZCode CLI 已验证通过官方附件接口发信至 Codex，未登录的 Grok 不计通过。MCP 拉取不算 GUI 自动唤醒。
 
-1. 用旧版程序对原数据目录执行 `--operator stop`，确认旧 `serve` 进程已退出。将整个数据目录备份到独立位置，保留旧版程序和配套 Lua 文件。先在副本上演练。
-2. 解压新运行包到新位置，将 `$post` 指向新版程序，`$homeDir` 指向待升级的数据目录。由原操作者运行 `& $post --home "$homeDir" --operator upgrade`。升级取得服务使用的独占锁，检查库完整性，把 schema 2 原子升级到 3。普通命令发现 V2 旧库时返回 `upgrade_required`，应走升级流程。
-3. 核对成功回执中的 `schema=3`，再检查任命和已知邮件状态。若返回失败，保留错误回执并检查旧库完整性。重复执行已成功的升级会返回 `changed=false`。需要回退时，用旧版程序访问升级前的备份。恢复后手动启动 `serve`，检查 `health`。程序或数据搬到新位置后，重新生成并审阅工作区指引。
+## 升级旧库
+
+支持 schema 2 或 3 显式升级到 4。先用旧版停止服务，确认退出，备份整个数据目录及旧程序与配套 Lua。先在副本上演练。
+
+```powershell
+& $post --home "$homeDir" --operator upgrade
+& $post --home "$homeDir" version
+```
+
+升级持独占锁并在单事务内检查和迁移，成功后核对 `schema=4`、任命与邮件状态。重复升级应返回 `changed=false`。失败时保留回执并检查备份；回退使用升级前备份和对应旧版程序。升级后重新生成并审阅工作区指引，再手动启动服务。
 
 ## 源码构建与验证
 
-源码需要支持 C23 的 GCC、CMake、Ninja 和 Python 3。缺少缓存时，首次配置会从固定官方地址下载并校验 Lua、SQLite、cJSON。组件许可与摘要见 [THIRD_PARTY.md](THIRD_PARTY.md)。Windows GCC 16.2.0 已在中文路径及含空格的构建路径完成构建和测试，其他环境须自行验证。
+需要 C23 GCC、CMake、Ninja 和 Python 3。缺少缓存时配置会从固定官方地址下载并校验依赖，许可见 [THIRD_PARTY.md](THIRD_PARTY.md)。离线构建先备齐归档，再加入 `-DHJPOST_OFFLINE=ON`。
 
 ```powershell
 cmake -S . -B .local/build -G Ninja -DCMAKE_C_COMPILER=gcc -DCMAKE_BUILD_TYPE=Release
@@ -160,14 +204,7 @@ cmake --build .local/build
 ctest --test-dir .local/build --output-on-failure
 ```
 
-配置时找到 Python 3.9 或更新版本后，CTest 会注册回归套件。Windows 上包括 V3 命令行、补领和升级测试。升级测试需使用旧版 0.2.0 程序，可用 `HJPOST_TEST_V2_EXE` 指向其绝对路径。找不到旧版时，该项会跳过。验收场景请查看源码包内的 `BDD.md`。离线构建前按第三方说明备齐归档，再加入 `-DHJPOST_OFFLINE=ON`。
-
-如需单独运行全部 Python 测试，可在 Windows 源码根目录执行
-
-```powershell
-$env:HJPOST_TEST_EXE = (Resolve-Path ./.local/build/hjpost.exe).Path
-python -B -m unittest discover -s tests -p "test_*.py"
-```
+找到 Python 3.9 或更新版本时，CTest 注册 V2 至 V4 回归套件并传入程序路径。真实宿主适配的合成测试限 Windows。旧版升级测试需用 `HJPOST_TEST_V2_EXE` 指向旧版 0.2.0 程序，缺少时会跳过相应测试。验收场景见 [BDD.md](BDD.md)。
 
 ## 打包
 
@@ -176,16 +213,8 @@ python -B tools/release.py
 python -B tools/release.py --runtime
 ```
 
-分别生成源码包和运行包及 SHA-256 摘要。源码包含公开清单中的源码、测试、工具与文档。运行包包含程序、Lua 模块、探针、清单工具及第三方声明，无需再编译。运行包构建需要 GCC。`--runtime --offline` 要求三份依赖归档均已缓存并通过校验。缺少缓存时，默认允许从固定官方地址补齐。扫描失败会阻断发布。私信、账册、日志、密钥和本机配置不得加入公开清单。项目的使用与分发许可须由权利人另行明确。
+分别生成源码包、运行包及 SHA-256 摘要。运行包含程序、Lua、探针和第三方声明。构建运行包需要 CMake、Ninja 和 GCC。`--runtime --offline` 要求依赖归档已缓存且校验通过。私信、账册、密钥和本机配置不得加入公开清单。项目使用与分发许可须由权利人另行明确。
 
-## V1 旧实验
+## 历史实验
 
-V1 的 `huaijin-post` 保留十会话合成路由与岗位交接实验，不提供自动岗位管理。Windows 运行包可运行
-
-```powershell
-1..10 | ForEach-Object { 'session-{0:00}' -f $_ } | & ./huaijin-post.exe duty-lab
-```
-
-源码构建后可用 `huaijin-post thread-lab 3`，从标准输入传入十行互异 ASCII 标识。旧只读清单工具支持 `--workspace`、`--prefix`，默认输出匿名摘要，`--emit-ids` 仅供操作者核准后的本地管道使用。标题不授岗。
-
-V1 与 V2 的合成任命仅用于实验。桌面队列输入可被宿主记录为 `userMessage`，邮局仍须在原对话核验证据，收件端仍按授权处理正文。
+V1 的 `huaijin-post` 保留十会话合成路由与岗位交接实验。V2 的原生任命、邮件、定向队列和证据流程保留。V3 增加原收件端补领与内置 CLI。Windows 隔离实验曾验证桌面端与原生 TUI、内置 CLI 的双向收发，以及停服后补领。旧实验不代表其他平台或宿主已通过。

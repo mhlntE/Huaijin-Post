@@ -12,10 +12,13 @@
 !/src/post.c
 !/src/v2/
 /src/v2/*
+!/src/v2/adapter.c
+!/src/v2/cage.c
 !/src/v2/codex_win.h
 !/src/v2/codex.c
 !/src/v2/json.c
 !/src/v2/main.c
+!/src/v2/platforms.c
 !/src/v2/policy.c
 !/src/v2/runtime.h
 !/src/v2/session.c
@@ -41,6 +44,18 @@
 !/tests/test_v3_pickup.py
 !/tests/test_v3_session.py
 !/tests/test_v3_upgrade.py
+!/tests/test_v4_adapter.py
+!/tests/test_v4_bridge.py
+!/tests/test_v4_cage.py
+!/tests/test_v4_hub.py
+!/tests/test_v4_mcp.py
+!/tests/test_v4_platforms.py
+!/tests/test_v4_provider.py
+!/tests/test_v4_station.py
+!/tests/test_v4_idle.py
+!/tests/test_v4_reads.py
+!/tests/test_v4_service_contention.py
+!/tests/test_v4_writer.py
 !/tests/v2_fixture.py
 !/tools/
 /tools/*
@@ -60,6 +75,10 @@
 !/lua/mail.lua
 !/lua/policy.lua
 !/lua/service.lua
+!/lua/bridge.lua
+!/lua/mcp.lua
+!/lua/provider.lua
+!/lua/station.lua
 
 !/cmake/
 /cmake/*

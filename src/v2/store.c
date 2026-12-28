@@ -1,3 +1,7 @@
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "runtime.h"
 
 #include <lauxlib.h>
@@ -6,6 +10,196 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#endif
+
+#define WRITER_WAIT_MS UINT64_C(5000)
+#define STOP_CHECK_MS UINT64_C(25)
+
+static uint64_t writer_clock(void)
+{
+#ifdef _WIN32
+    return GetTickCount64();
+#else
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        return UINT64_MAX;
+    }
+    return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+#endif
+}
+
+static unsigned writer_delay(uint64_t started)
+{
+    const uint64_t now = writer_clock();
+    if (hj_is_stopping() || started == UINT64_MAX || now < started || now - started >= WRITER_WAIT_MS) {
+        return 0;
+    }
+    const uint64_t left = WRITER_WAIT_MS - (now - started);
+    return (unsigned)(left < STOP_CHECK_MS ? left : STOP_CHECK_MS);
+}
+
+static void wait_slice(unsigned delay)
+{
+#ifdef _WIN32
+    Sleep(delay);
+#else
+    poll(NULL, 0, (int)delay);
+#endif
+}
+
+static int wait_for_database(void *context, int previous)
+{
+    hj_runtime *runtime = context;
+    if (previous == 0) {
+        runtime->database_busy_since = writer_clock();
+    }
+    const unsigned delay = writer_delay(runtime->database_busy_since);
+    if (delay == 0) {
+        return 0;
+    }
+    wait_slice(delay);
+    return writer_delay(runtime->database_busy_since) != 0;
+}
+
+#ifdef _WIN32
+static const char *wait_for_writer(HANDLE file, uint64_t started)
+{
+    OVERLAPPED request = {0};
+    request.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (request.hEvent == NULL) {
+        return "database_writer_lock";
+    }
+    const char *error = NULL;
+    if (!LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &request)) {
+        error = "database_writer_lock";
+        if (GetLastError() == ERROR_IO_PENDING) {
+            DWORD bytes;
+            for (;;) {
+                const unsigned delay = writer_delay(started);
+                if (delay == 0) {
+                    error = "database_busy";
+                    break;
+                }
+                const DWORD wake = WaitForSingleObject(request.hEvent, delay);
+                if (wake == WAIT_TIMEOUT) {
+                    continue;
+                }
+                if (wake == WAIT_OBJECT_0) {
+                    error = GetOverlappedResult(file, &request, &bytes, FALSE) ? NULL : error;
+                }
+                break;
+            }
+            if (error != NULL) {
+                // Drain the request before destroying OVERLAPPED or its event, including a late grant.
+                CancelIoEx(file, &request);
+                GetOverlappedResult(file, &request, &bytes, TRUE);
+            }
+        }
+    }
+    CloseHandle(request.hEvent);
+    return error;
+}
+#endif
+
+static const char *writer_acquire(hj_runtime *runtime)
+{
+    if (runtime->writer_held) {
+        return NULL;
+    }
+    const uint64_t started = writer_clock();
+    if (writer_delay(started) == 0) {
+        return "database_busy";
+    }
+    char *path = hj_join_path(runtime->home, "writer.lock");
+    if (path == NULL) {
+        return "no_memory";
+    }
+#ifdef _WIN32
+    wchar_t *wide = hj_widen(path);
+    free(path);
+    if (wide == NULL) {
+        return "no_memory";
+    }
+    HANDLE file = CreateFileW(wide, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              NULL, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OVERLAPPED, NULL);
+    free(wide);
+    if (file == INVALID_HANDLE_VALUE) {
+        return "database_writer_lock";
+    }
+    BY_HANDLE_FILE_INFORMATION info;
+    const char *error = "database_writer_lock";
+    if (GetFileInformationByHandle(file, &info) && info.nNumberOfLinks == 1 &&
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0) {
+        error = wait_for_writer(file, started);
+    }
+    if (error != NULL || hj_is_stopping()) {
+        CloseHandle(file);
+        return error != NULL ? error : "database_busy";
+    }
+    runtime->writer_handle = file;
+#else
+    const int file = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    free(path);
+    if (file < 0) {
+        return "database_writer_lock";
+    }
+    struct stat info;
+    if (fstat(file, &info) != 0 || !S_ISREG(info.st_mode) || info.st_nlink != 1) {
+        close(file);
+        return "database_writer_lock";
+    }
+    struct flock range = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_len = 1};
+    for (;;) {
+        const unsigned delay = writer_delay(started);
+        if (delay == 0) {
+            close(file);
+            return "database_busy";
+        }
+        if (fcntl(file, F_SETLK, &range) == 0) {
+            break;
+        }
+        if (errno != EACCES && errno != EAGAIN && errno != EINTR) {
+            close(file);
+            return "database_writer_lock";
+        }
+        // POSIX has no timed record-lock call. Sleep in the kernel between attempts.
+        wait_slice(delay);
+    }
+    if (hj_is_stopping()) {
+        close(file);
+        return "database_busy";
+    }
+    runtime->writer_fd = file;
+#endif
+    runtime->writer_held = true;
+    return NULL;
+}
+
+static void writer_release(hj_runtime *runtime)
+{
+    if (!runtime->writer_held) {
+        return;
+    }
+#ifdef _WIN32
+    OVERLAPPED range = {0};
+    UnlockFileEx(runtime->writer_handle, 0, 1, 0, &range);
+    CloseHandle(runtime->writer_handle);
+    runtime->writer_handle = NULL;
+#else
+    close(runtime->writer_fd);
+#endif
+    runtime->writer_held = false;
+}
 
 static const char *sql_error(int result)
 {
@@ -86,7 +280,7 @@ static const char *verify_schema(sqlite3 *database, hj_store_mode mode)
     if (version == HJPOST_SCHEMA_VERSION) {
         return NULL;
     }
-    if (version == HJPOST_PREVIOUS_SCHEMA_VERSION) {
+    if (version >= HJPOST_EARLIEST_UPGRADE_SCHEMA_VERSION && version < HJPOST_SCHEMA_VERSION) {
         return mode == HJ_DB_UPGRADE ? NULL : "upgrade_required";
     }
     if (version != 0 || mode != HJ_DB_INIT) {
@@ -98,6 +292,30 @@ static const char *verify_schema(sqlite3 *database, hj_store_mode mode)
         return sql_error(result);
     }
     return occupied != 0 ? "schema_incompatible" : NULL;
+}
+
+static const char *ensure_wal(hj_runtime *runtime)
+{
+    bool wal = false;
+    int result = sqlite3_exec(runtime->db, "PRAGMA journal_mode", wal_enabled, &wal, NULL);
+    if (result != SQLITE_OK || wal) {
+        return result == SQLITE_OK ? NULL : sql_error(result);
+    }
+
+    const char *error = writer_acquire(runtime);
+    if (error != NULL) {
+        return error;
+    }
+    // Another process might have enabled WAL while we were waiting for write admission.
+    result = sqlite3_exec(runtime->db, "PRAGMA journal_mode", wal_enabled, &wal, NULL);
+    if (result == SQLITE_OK && !wal) {
+        result = sqlite3_exec(runtime->db, "PRAGMA journal_mode=WAL", wal_enabled, &wal, NULL);
+    }
+    writer_release(runtime);
+    if (result != SQLITE_OK) {
+        return sql_error(result);
+    }
+    return wal ? NULL : "database_wal_unavailable";
 }
 
 static int database_sidecars_present(const char *path, bool *present)
@@ -198,32 +416,47 @@ const char *hj_store_open(hj_runtime *runtime)
         return "no_memory";
     }
     const bool initializing = runtime->db_mode == HJ_DB_INIT;
+    const bool inspecting = runtime->db_mode == HJ_DB_INSPECT;
+    if (inspecting && hj_path_missing(path)) {
+        bool sidecars = false;
+        const int result = database_sidecars_present(path, &sidecars);
+        free(path);
+        if (result != SQLITE_OK) {
+            return sql_error(result);
+        }
+        return sidecars ? "database_unavailable" : NULL;
+    }
     sqlite3 *preview = NULL;
     int result = open_schema_preview(path, &preview);
     const char *schema_error = NULL;
     if (result == SQLITE_OK) {
-        sqlite3_busy_timeout(preview, 5000);
+        sqlite3_busy_handler(preview, wait_for_database, runtime);
         schema_error = verify_schema(preview, runtime->db_mode);
     } else if (result != SQLITE_CANTOPEN || !initializing) {
         schema_error = result == SQLITE_CANTOPEN ? "database_unavailable" : sql_error(result);
     }
-    sqlite3_close(preview);
     if (schema_error != NULL) {
+        sqlite3_close(preview);
         free(path);
         return schema_error;
     }
 
-    int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW;
-    if (initializing) {
-        flags |= SQLITE_OPEN_CREATE;
+    if (inspecting) {
+        runtime->db = preview;
+    } else {
+        sqlite3_close(preview);
+        int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW;
+        if (initializing) {
+            flags |= SQLITE_OPEN_CREATE;
+        }
+        result = sqlite3_open_v2(path, &runtime->db, flags, NULL);
     }
-    result = sqlite3_open_v2(path, &runtime->db, flags, NULL);
     free(path);
     if (result != SQLITE_OK) {
         return result == SQLITE_CANTOPEN ? "database_unavailable" : sql_error(result);
     }
     sqlite3_extended_result_codes(runtime->db, 1);
-    result = sqlite3_busy_timeout(runtime->db, 5000);
+    result = sqlite3_busy_handler(runtime->db, wait_for_database, runtime);
     if (result != SQLITE_OK) {
         return sql_error(result);
     }
@@ -236,21 +469,17 @@ const char *hj_store_open(hj_runtime *runtime)
         result = sqlite3_db_config(runtime->db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, NULL);
     }
     if (result == SQLITE_OK) {
-        result = sqlite3_exec(runtime->db,
-                              "PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL",
-                              NULL, NULL, NULL);
+        const char *settings = inspecting ? "PRAGMA temp_store=MEMORY; PRAGMA query_only=ON" :
+            "PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL";
+        result = sqlite3_exec(runtime->db, settings, NULL, NULL, NULL);
     }
     if (result != SQLITE_OK) {
         return sql_error(result);
     }
-    if (runtime->db_mode != HJ_DB_UPGRADE) {
-        bool wal = false;
-        result = sqlite3_exec(runtime->db, "PRAGMA journal_mode=WAL", wal_enabled, &wal, NULL);
-        if (result != SQLITE_OK) {
-            return sql_error(result);
-        }
-        if (!wal) {
-            return "database_wal_unavailable";
+    if (runtime->db_mode == HJ_DB_OPEN || runtime->db_mode == HJ_DB_INIT) {
+        const char *wal_error = ensure_wal(runtime);
+        if (wal_error != NULL) {
+            return wal_error;
         }
     }
     result = sqlite3_set_authorizer(runtime->db, authorize_sql, NULL);
@@ -259,7 +488,7 @@ const char *hj_store_open(hj_runtime *runtime)
 
 const char *hj_store_check_complete(const hj_runtime *runtime)
 {
-    if (runtime->db == NULL || runtime->db_mode == HJ_DB_OPEN) {
+    if (runtime->db == NULL || (runtime->db_mode != HJ_DB_INIT && runtime->db_mode != HJ_DB_UPGRADE)) {
         return NULL;
     }
     int version = -1;
@@ -276,6 +505,7 @@ const char *hj_store_check_complete(const hj_runtime *runtime)
 void hj_store_close(hj_runtime *runtime)
 {
     if (runtime->db == NULL) {
+        writer_release(runtime);
         return;
     }
     for (sqlite3_stmt *statement; (statement = sqlite3_next_stmt(runtime->db, NULL)) != NULL;) {
@@ -286,6 +516,7 @@ void hj_store_close(hj_runtime *runtime)
     }
     sqlite3_close(runtime->db);
     runtime->db = NULL;
+    writer_release(runtime);
 }
 
 static int bind_value(lua_State *L, sqlite3_stmt *statement, int parameter)
@@ -310,10 +541,10 @@ static int bind_value(lua_State *L, sqlite3_stmt *statement, int parameter)
     }
 }
 
-static const char *bind_parameters(lua_State *L, sqlite3_stmt *statement)
+static const char *bind_parameters(lua_State *L, sqlite3_stmt *statement, int arguments)
 {
     const int count = sqlite3_bind_parameter_count(statement);
-    if (count != lua_gettop(L) - 1) {
+    if (count != arguments) {
         return "sql_parameters";
     }
     for (int parameter = 1; parameter <= count; parameter++) {
@@ -359,6 +590,31 @@ static void push_column(lua_State *L, sqlite3_stmt *statement, int column)
     }
 }
 
+typedef struct {
+    hj_runtime *runtime;
+    sqlite3_stmt *statement;
+    bool rollback_on_unwind;
+} sql_scope;
+
+static int close_sql_scope(lua_State *L)
+{
+    sql_scope *scope = lua_touserdata(L, 1);
+    hj_runtime *runtime = scope->runtime;
+    sqlite3_finalize(scope->statement);
+    scope->statement = NULL;
+    if (scope->rollback_on_unwind && !sqlite3_get_autocommit(runtime->db)) {
+        sqlite3_exec(runtime->db, "ROLLBACK", NULL, NULL, NULL);
+        if (!sqlite3_get_autocommit(runtime->db)) {
+            hj_store_close(runtime);
+            return 0;
+        }
+    }
+    if (sqlite3_get_autocommit(runtime->db)) {
+        writer_release(runtime);
+    }
+    return 0;
+}
+
 static int sql_query(lua_State *L)
 {
     hj_runtime *runtime = lua_touserdata(L, lua_upvalueindex(1));
@@ -374,9 +630,16 @@ static int sql_query(lua_State *L)
         return hj_error(L, "sql_parameters");
     }
 
-    sqlite3_stmt *statement = NULL;
+    const int arguments = lua_gettop(L) - 1;
+    sql_scope *scope = lua_newuserdatauv(L, sizeof *scope, 0);
+    *scope = (sql_scope){.runtime = runtime};
+    luaL_setmetatable(L, "hjpost.sql_scope");
+    const int scope_index = lua_gettop(L);
+    lua_toclose(L, scope_index);
+
     const char *tail = NULL;
-    int result = sqlite3_prepare_v2(runtime->db, query, (int)length, &statement, &tail);
+    int result = sqlite3_prepare_v2(runtime->db, query, (int)length, &scope->statement, &tail);
+    sqlite3_stmt *statement = scope->statement;
     const char *error = result == SQLITE_OK ? NULL : sql_error(result);
     if (error == NULL) {
         if (statement == NULL) {
@@ -384,14 +647,27 @@ static int sql_query(lua_State *L)
         } else if (!only_space(tail)) {
             error = "sql_multiple_statements";
         } else {
-            error = bind_parameters(L, statement);
+            error = bind_parameters(L, statement, arguments);
         }
     }
     if (error != NULL) {
-        sqlite3_finalize(statement);
         return hj_error(L, error);
     }
 
+    if (!sqlite3_stmt_readonly(statement) && !sqlite3_stmt_isexplain(statement)) {
+        if (runtime->db_mode == HJ_DB_INSPECT) {
+            return hj_error(L, sql_error(SQLITE_READONLY));
+        }
+        if (!runtime->writer_held && !sqlite3_get_autocommit(runtime->db)) {
+            return hj_error(L, "sql_read_transaction");
+        }
+        error = writer_acquire(runtime);
+        if (error != NULL) {
+            return hj_error(L, error);
+        }
+    }
+    // Allocation failures in result marshalling can cross this C frame via Lua's longjmp.
+    scope->rollback_on_unwind = runtime->writer_held;
     lua_newtable(L);
     hj_json_mark_array(L, -1);
     lua_Integer row_index = 1;
@@ -402,7 +678,6 @@ static int sql_query(lua_State *L)
         for (int column = 0; column < columns; column++) {
             const char *name = sqlite3_column_name(statement, column);
             if (name == NULL) {
-                sqlite3_finalize(statement);
                 return hj_error(L, "no_memory");
             }
             push_column(L, statement, column);
@@ -411,6 +686,9 @@ static int sql_query(lua_State *L)
         lua_rawseti(L, -2, row_index++);
     }
     const int finalize_result = sqlite3_finalize(statement);
+    scope->statement = NULL;
+    scope->rollback_on_unwind = false;
+    lua_closeslot(L, scope_index);
     if (result != SQLITE_DONE || finalize_result != SQLITE_OK) {
         return hj_error(L, sql_error(result != SQLITE_DONE ? result : finalize_result));
     }
@@ -422,7 +700,60 @@ static int sql_query(lua_State *L)
 
 void hj_register_store(lua_State *L, hj_runtime *runtime)
 {
+    luaL_newmetatable(L, "hjpost.sql_scope");
+    lua_pushcfunction(L, close_sql_scope);
+    lua_setfield(L, -2, "__close");
+    lua_pop(L, 1);
     lua_pushlightuserdata(L, runtime);
     lua_pushcclosure(L, sql_query, 1);
     lua_setfield(L, -2, "sql");
+}
+
+static void wrap_io(lua_State *L, hj_runtime *runtime, int index, bool wrap_results);
+
+static int guarded_io(lua_State *L)
+{
+    hj_runtime *runtime = lua_touserdata(L, lua_upvalueindex(1));
+    if (runtime->writer_held) {
+        return hj_error(L, "database_write_in_progress");
+    }
+    const int arguments = lua_gettop(L);
+    lua_pushvalue(L, lua_upvalueindex(2));
+    lua_insert(L, 1);
+    lua_call(L, arguments, LUA_MULTRET);
+    const int results = lua_gettop(L);
+    if (lua_toboolean(L, lua_upvalueindex(3))) {
+        for (int index = 1; index <= results; index++) {
+            if (lua_isfunction(L, index)) {
+                wrap_io(L, runtime, index, false);
+            }
+        }
+    }
+    return results;
+}
+
+static void wrap_io(lua_State *L, hj_runtime *runtime, int index, bool wrap_results)
+{
+    index = lua_absindex(L, index);
+    lua_pushlightuserdata(L, runtime);
+    lua_pushvalue(L, index);
+    lua_pushboolean(L, wrap_results);
+    lua_pushcclosure(L, guarded_io, 3);
+    lua_replace(L, index);
+}
+
+void hj_guard_store_io(lua_State *L, hj_runtime *runtime)
+{
+    static const char *const operations[] = {
+        "locate", "rpc", "queue", "session_open", "session_read", "session_write", "session_close",
+        "terminal_read", "client_run", "mcp_read", "platforms", "cage_open",
+    };
+    for (size_t index = 0; index < sizeof operations / sizeof *operations; index++) {
+        const char *name = operations[index];
+        if (lua_getfield(L, -1, name) == LUA_TFUNCTION) {
+            // The Cage transport also returns closures for its two subsequent I/O operations.
+            wrap_io(L, runtime, -1, strcmp(name, "cage_open") == 0);
+        }
+        lua_setfield(L, -2, name);
+    }
 }

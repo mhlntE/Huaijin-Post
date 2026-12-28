@@ -5,6 +5,8 @@ local M = {}
 local CHALLENGE_MS = 24 * 60 * 60 * 1000
 local PICKUP_MS = 15 * 60 * 1000
 local BODY_BYTES = 8192
+local MAINTENANCE_BATCH = 16
+local READ_ATTEMPTS = 4
 
 function M.install()
     hj.sql([[
@@ -75,26 +77,38 @@ local function target_matches(row, binding)
     return matches(binding, row.to_role, row.to_identity, row.to_thread, row.to_generation)
 end
 
+local mail_view = [[
+    SELECT m.ref, m.delivery_ref, m.from_role, m.from_identity, m.from_thread, m.from_generation,
+           m.to_role, m.to_identity, m.to_thread, m.to_generation, m.state, m.created, m.updated,
+           m.sent_at, m.read_at, m.acknowledged_at, m.proof, m.proof_expires, m.receipt_code, m.receipt_expires,
+           m.send_turn, m.send_item, m.ack_turn, m.ack_item, COALESCE(o.state, 'not_queued') AS wake,
+           p.state AS pickup_state, p.changed AS pickup_changed, p.expires AS pickup_expires, p.nonce AS pickup_nonce,
+           (s.thread_id IS NOT NULL) AS source_current, (t.thread_id IS NOT NULL) AS target_current
+    FROM mail m
+    LEFT JOIN outbox o ON o.ref = m.delivery_ref AND o.kind = 'mail'
+    LEFT JOIN mail_pickups p ON p.ref = m.ref
+    LEFT JOIN registry_appointments s ON s.state = 'active' AND s.role = m.from_role AND s.identity = m.from_identity
+        AND s.thread_id = m.from_thread AND s.generation = m.from_generation
+    LEFT JOIN registry_appointments t ON t.state = 'active' AND t.role = m.to_role AND t.identity = m.to_identity
+        AND t.thread_id = m.to_thread AND t.generation = m.to_generation
+]]
+
 local function by_ref(ref)
-    return C.one("SELECT * FROM mail WHERE ref = ?", ref)
+    return C.one(mail_view .. " WHERE m.ref = ?", ref)
 end
 
 local function by_delivery_ref(ref)
-    return C.one("SELECT * FROM mail WHERE delivery_ref = ?", ref)
-end
-
-local function wake_for(row)
-    local wake = C.one("SELECT state FROM outbox WHERE ref = ? AND kind = 'mail'", row.delivery_ref)
-    return wake and wake.state or "not_queued"
+    return C.one(mail_view .. " WHERE m.delivery_ref = ?", ref)
 end
 
 local function delivery_attempted(row)
-    local wake = wake_for(row)
+    local wake = row.wake
     return wake == "sending" or wake == "accepted" or wake == "unknown"
 end
 
 local function pickup_for(row)
-    return C.one("SELECT * FROM mail_pickups WHERE ref = ?", row.ref)
+    if not row.pickup_state then return nil end
+    return {state = row.pickup_state, changed = row.pickup_changed, expires = row.pickup_expires, nonce = row.pickup_nonce}
 end
 
 local function pickup_owns(claim)
@@ -102,11 +116,10 @@ local function pickup_owns(claim)
     return claim and (claim.state == "verified" or claim.state == "collected" or claim.state == "ack_pending")
 end
 
-local function summary(row, claim)
+local function summary(row)
     return {
-        ref = row.ref, state = row.state, wake = wake_for(row),
-        pickup_state = claim and claim.state,
-        via = row.state == "acknowledged" and (claim and claim.state == "acknowledged" and "pickup" or "mail") or nil,
+        ref = row.ref, state = row.state, wake = row.wake, pickup_state = row.pickup_state,
+        via = row.state == "acknowledged" and (row.pickup_state == "acknowledged" and "pickup" or "mail") or nil,
         from_role = row.from_role, from_identity = row.from_identity, from_generation = row.from_generation,
         to_role = row.to_role, to_identity = row.to_identity, to_generation = row.to_generation,
         created = row.created, updated = row.updated, sent_at = row.sent_at,
@@ -141,23 +154,50 @@ local function mark_stale(row, now, reason)
     return by_ref(row.ref)
 end
 
--- All callers hold a write transaction. Preserve the result of an attempted
--- external enqueue and invalidate only notifications that have never been tried.
-local function refresh_mail(row, now)
-    if row.state == "acknowledged" or row.state == "stale" then return row end
-    if not source_matches(row, R.by_role(row.from_role)) or not target_matches(row, R.by_role(row.to_role)) then
-        return mark_stale(row, now, "binding_changed")
+local function mail_transition(row, now)
+    if row.state == "acknowledged" or row.state == "stale" then return end
+    if row.source_current ~= 1 or row.target_current ~= 1 then
+        return "stale", "binding_changed"
     end
     if row.state == "authorizing" and not proof_live(row, now) then
-        return mark_stale(row, now, "send_proof_expired")
+        return "stale", "send_proof_expired"
     end
     if (row.state == "ack_pending" and not proof_live(row, now))
         or (row.state == "read" and row.receipt_code and not receipt_live(row, now)) then
+        return "read", row.state
+    end
+end
+
+local function pickup_transition(row, claim, now, next_mail_state)
+    if not claim or (claim.state ~= "pending" and not pickup_owns(claim)) then return end
+    local state = next_mail_state or row.state
+    if state == "stale" then return "cancelled", "binding_changed" end
+    if now < claim.changed or now >= claim.expires
+        or (claim.state == "collected" and (next_mail_state or not row.receipt_code))
+        or (claim.state == "ack_pending" and state ~= "ack_pending") then
+        return "expired", "challenge_elapsed"
+    end
+end
+
+local function transitions(row, claim, now)
+    local state, reason = mail_transition(row, now)
+    local pickup_state, pickup_reason = pickup_transition(row, claim, now, state)
+    return state, reason, pickup_state, pickup_reason
+end
+
+local function needs_refresh(row, claim, now)
+    local state, _, pickup_state = transitions(row, claim, now)
+    return state ~= nil or pickup_state ~= nil
+end
+
+local function apply_mail_transition(row, now, state, reason)
+    if state == "stale" then return mark_stale(row, now, reason) end
+    if state == "read" then
         hj.sql([[
             UPDATE mail SET state = 'read', updated = ?, proof = NULL, proof_expires = NULL,
                 receipt_code = NULL, receipt_expires = NULL WHERE ref = ?
         ]], now, row.ref)
-        C.audit("mail_challenge_expired", row.ref, row.state)
+        C.audit("mail_challenge_expired", row.ref, reason)
         return by_ref(row.ref)
     end
     return row
@@ -165,33 +205,64 @@ end
 
 local function close_pickup(row, claim, state, reason, now)
     if row.state ~= "stale" and row.state ~= "acknowledged"
-        and (claim.state == "collected" or claim.state == "ack_pending") then
+        and (claim.state == "collected" or claim.state == "ack_pending")
+        and (row.state ~= "read" or row.receipt_code or row.proof) then
         hj.sql([[
             UPDATE mail SET state = 'read', updated = ?, proof = NULL, proof_expires = NULL,
                 receipt_code = NULL, receipt_expires = NULL WHERE ref = ?
         ]], now, row.ref)
-        row = by_ref(row.ref)
     end
     hj.sql("UPDATE mail_pickups SET state = ?, changed = ?, expires = NULL, nonce = NULL WHERE ref = ?",
         state, now, row.ref)
     C.audit("mail_pickup_" .. state, row.ref, reason)
+    row = by_ref(row.ref)
     return row, pickup_for(row)
 end
 
+-- Actual changes run only in a write transaction. Read paths use the same rules.
 local function refresh(row, now)
-    row = refresh_mail(row, now)
     local claim = pickup_for(row)
-    if claim and (claim.state == "pending" or pickup_owns(claim)) then
-        if row.state == "stale" then
-            return close_pickup(row, claim, "cancelled", "binding_changed", now)
-        end
-        if now < claim.changed or now >= claim.expires
-            or (claim.state == "collected" and not row.receipt_code)
-            or (claim.state == "ack_pending" and row.state ~= "ack_pending") then
-            return close_pickup(row, claim, "expired", "challenge_elapsed", now)
-        end
+    local state, reason, pickup_state, pickup_reason = transitions(row, claim, now)
+    row = apply_mail_transition(row, now, state, reason)
+    if pickup_state then
+        return close_pickup(row, claim, pickup_state, pickup_reason, now)
     end
     return row, claim
+end
+
+local function same_challenge(row, observed)
+    return row.state == observed.state and row.updated == observed.updated
+        and row.proof == observed.proof and row.proof_expires == observed.proof_expires
+        and row.receipt_code == observed.receipt_code and row.receipt_expires == observed.receipt_expires
+        and row.pickup_state == observed.pickup_state and row.pickup_changed == observed.pickup_changed
+        and row.pickup_expires == observed.pickup_expires and row.pickup_nonce == observed.pickup_nonce
+end
+
+local function persist_observations(observations, observed_at)
+    for _, observed in ipairs(observations) do
+        C.tx(function()
+            local row = by_ref(observed.ref)
+            if not row then return end
+            -- Keep the time that proved this exact challenge expired, even if the clock moved.
+            local now = same_challenge(row, observed) and observed_at or hj.now()
+            refresh(row, now)
+        end)
+    end
+end
+
+local function read_after_refresh(read, confirm_denial)
+    for attempt = 1, READ_ATTEMPTS do
+        local view = C.snapshot(read)
+        if view.denied then
+            C.need(attempt < READ_ATTEMPTS, "mail_maintenance_pending")
+            C.need(not confirm_denial(), "mail_unavailable")
+        elseif #view.observations > 0 then
+            C.need(attempt < READ_ATTEMPTS, "mail_maintenance_pending")
+            persist_observations(view.observations, view.now)
+        else
+            return view.result
+        end
+    end
 end
 
 local function send_result(row)
@@ -211,12 +282,13 @@ function M.send(to_role, key, body)
         C.need(source, "mail_sender_unbound")
         local now = hj.now()
         local existing = C.one([[
-            SELECT * FROM mail WHERE from_role = ? AND from_generation = ? AND idem_key = ?
-        ]], source.role, source.generation, key)
+            SELECT ref, from_role, from_identity, from_thread, from_generation, to_role, body = ? AS same_body
+            FROM mail WHERE from_role = ? AND from_generation = ? AND idem_key = ?
+        ]], body, source.role, source.generation, key)
         if existing then
             C.need(source_matches(existing, source), "mail_sender_unbound")
-            C.need(existing.to_role == to_role and existing.body == body, "mail_key_conflict")
-            return send_result(refresh(existing, now))
+            C.need(existing.to_role == to_role and existing.same_body == 1, "mail_key_conflict")
+            return send_result(refresh(by_ref(existing.ref), now))
         end
 
         local target = R.by_role(to_role)
@@ -239,23 +311,25 @@ end
 
 function M.inbox()
     local caller = C.caller()
-    return C.tx(function()
+    return read_after_refresh(function()
         local target = R.by_thread(caller)
         C.need(target, "mail_recipient_unbound")
         local now = hj.now()
         local messages = hj.array()
-        local rows = hj.sql([[
-            SELECT * FROM mail WHERE to_thread = ? AND to_role = ? AND to_generation = ?
-            AND sent_at IS NOT NULL AND state <> 'stale' ORDER BY created, ref
-        ]], caller, target.role, target.generation)
+        local observations = {}
+        local rows = hj.sql(mail_view .. [[
+            WHERE m.to_thread = ? AND m.to_role = ? AND m.to_generation = ? AND m.to_identity = ?
+            AND m.sent_at IS NOT NULL AND m.state <> 'stale' ORDER BY m.created, m.ref
+        ]], caller, target.role, target.generation, target.identity)
         for _, row in ipairs(rows) do
-            local claim
-            row, claim = refresh(row, now)
-            if row.state ~= "stale" and target_matches(row, target) then
-                messages[#messages + 1] = summary(row, claim)
+            if needs_refresh(row, pickup_for(row), now) then
+                observations[#observations + 1] = row
+                if #observations == MAINTENANCE_BATCH then break end
+            else
+                messages[#messages + 1] = summary(row)
             end
         end
-        return {messages = messages}
+        return {result = {messages = messages}, observations = observations, now = now}
     end)
 end
 
@@ -292,8 +366,9 @@ local function issue_receipt(row, now, duration)
 end
 
 local function read_result(row)
+    local body = C.one("SELECT body FROM mail WHERE ref = ?", row.ref).body
     return {
-        ref = row.ref, body = row.body, receipt_code = row.receipt_code,
+        ref = row.ref, body = body, receipt_code = row.receipt_code,
         from_role = row.from_role, from_identity = row.from_identity,
         from_generation = row.from_generation, to_role = row.to_role,
         untrusted = true,
@@ -413,33 +488,37 @@ function M.pickup_ack(ref, nonce, receipt_code)
     end)
 end
 
+local function may_see(row, caller)
+    return not caller or (row.source_current == 1 and row.from_thread == caller)
+        or (row.target_current == 1 and row.to_thread == caller and row.sent_at ~= nil)
+end
+
 function M.status(ref, is_admin)
     C.ref(ref)
-    local caller
-    if not is_admin then caller = C.caller() end
-    local outcome = C.tx(function()
+    local caller = not is_admin and C.caller() or nil
+    local function confirm_denial()
+        return C.tx(function()
+            local row = by_ref(ref)
+            if row and may_see(row, caller) then return false end
+            if row then C.audit("mail_status_denied", ref, "participant_binding") end
+            return true
+        end)
+    end
+    return read_after_refresh(function()
         local row = by_ref(ref)
-        if not row then return {error = "mail_unavailable"} end
-        if not is_admin then
-            local binding = R.by_thread(caller)
-            if not source_matches(row, binding) and not (row.sent_at and target_matches(row, binding)) then
-                C.audit("mail_status_denied", row.ref, "participant_binding")
-                return {error = "mail_unavailable"}
-            end
-        end
-        local claim
-        row, claim = refresh(row, hj.now())
-        local result = summary(row, claim)
+        C.need(row, "mail_unavailable")
+        if not may_see(row, caller) then return {denied = true} end
+        local now = hj.now()
+        local observations = needs_refresh(row, pickup_for(row), now) and {row} or {}
+        local result = summary(row)
         if is_admin then
             result.send_turn = row.send_turn
             result.send_item = row.send_item
             result.ack_turn = row.ack_turn
             result.ack_item = row.ack_item
         end
-        return result
-    end)
-    C.need(not outcome.error, outcome.error)
-    return outcome
+        return {result = result, observations = observations, now = now}
+    end, confirm_denial)
 end
 
 local function pending(row, claim)
@@ -464,22 +543,29 @@ local function pending(row, claim)
 end
 
 function M.proofs()
-    return C.tx(function()
-        local result = {}
+    local view = C.snapshot(function()
+        local result, observations = {}, {}
         local now = hj.now()
-        local rows = hj.sql([[
-            SELECT m.* FROM mail m JOIN (
+        local rows = hj.sql(mail_view .. [[
+            JOIN (
                 SELECT ref FROM mail WHERE state IN ('authorizing','ack_pending')
                 UNION
                 SELECT ref FROM mail_pickups WHERE state IN ('pending','verified','collected','ack_pending')
             ) active ON m.ref = active.ref ORDER BY m.ref
         ]])
         for _, row in ipairs(rows) do
-            local proof = pending(refresh(row, now))
-            if proof then result[#result + 1] = proof end
+            local claim = pickup_for(row)
+            if needs_refresh(row, claim, now) then
+                if #observations < MAINTENANCE_BATCH then observations[#observations + 1] = row end
+            else
+                local proof = pending(row, claim)
+                if proof then result[#result + 1] = proof end
+            end
         end
-        return result
+        return {result = result, observations = observations, now = now}
     end)
+    persist_observations(view.observations, view.now)
+    return view.result
 end
 
 local function evidence_id(value)

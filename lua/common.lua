@@ -12,8 +12,8 @@ function C.errcode(value, fallback)
     return fallback
 end
 
-function C.tx(fn)
-    hj.sql("BEGIN IMMEDIATE")
+local function transaction(begin, fn)
+    hj.sql(begin)
     local ok, result = pcall(fn)
     if ok then
         local committed, commit_error = pcall(hj.sql, "COMMIT")
@@ -22,6 +22,14 @@ function C.tx(fn)
     end
     pcall(hj.sql, "ROLLBACK")
     error(result, 0)
+end
+
+function C.tx(fn)
+    return transaction("BEGIN IMMEDIATE", fn)
+end
+
+function C.snapshot(fn)
+    return transaction("BEGIN", fn)
 end
 
 function C.one(sql, ...)

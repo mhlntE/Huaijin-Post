@@ -17,7 +17,7 @@ EXE_ARG = os.environ.get("HJPOST_TEST_EXE")
 if __name__ == "__main__" and not EXE_ARG and len(sys.argv) == 2:
     EXE_ARG = sys.argv.pop()
 EXE = Path(EXE_ARG).resolve(strict=True) if EXE_ARG else None
-WORK = Path(__file__).resolve().parents[1] / ".local" / "v3" / "core"
+WORK = Path(__file__).resolve().parents[1] / ".local" / "v4" / "clilab" / "runtime"
 WORK.mkdir(parents=True, exist_ok=True)
 
 MAIN = """
@@ -45,6 +45,34 @@ return function(args)
         if args[2] == "rollback" then error("upgrade_failed", 0) end
         hj.sql("COMMIT")
         return {schema = hj.schema_version, changed = true}
+    elseif cmd == "platforms" then
+        local result = {database_open = hj.database_open}
+        if hj.database_open then
+            if args[2] == "try-write" then
+                hj.sql("INSERT INTO sample VALUES (?, ?)", "platforms-pending", "must-not-commit")
+            end
+            result.rows = hj.array(hj.sql("SELECT * FROM sample ORDER BY key"))
+        end
+        return result
+    elseif cmd == "adapter-surface" then
+        return {available = type(hj.client_run) == "function" and type(hj.mcp_read) == "function"
+            and type(hj.mcp_mode) == "function"}
+    elseif cmd == "mcp" then
+        if args[2] == "fail-before" then error("fixture_before", 0) end
+        if args[2] == "no-mode" then return {unexpected = true} end
+        hj.mcp_mode()
+        hj.mcp_mode()
+        if args[2] == "transaction" then
+            hj.sql("BEGIN IMMEDIATE")
+            hj.sql("INSERT INTO sample VALUES (?, ?)", "mcp-pending", "uncommitted")
+            return
+        end
+        hj.emit(hj.json({jsonrpc = "2.0", id = 1, result = {ready = true}}))
+        if args[2] == "fail-after" then error("fixture_after", 0) end
+        return
+    elseif cmd == "mcp-denied" then
+        hj.mcp_mode()
+        return {}
     elseif cmd == "session-surface" then
         return {available = type(hj.session_open) == "function" and type(hj.session_write) == "function"
             and type(hj.session_read) == "function" and type(hj.session_close) == "function"
@@ -81,7 +109,10 @@ return function(args)
         local seal = require("common")
         return {blocked = io == nil and os == nil and debug == nil and loadfile == nil
             and dofile == nil and load == nil and package == nil and print == nil and not ok and not suffix,
-            seal = seal, hosts = require("hosts"), cli = require("cli"), random = hj.random(), now = hj.now()}
+            seal = seal, hosts = require("hosts"), cli = require("cli"),
+            bridge = require("bridge"), provider = require("provider"),
+            station = require("station"), mcp = require("mcp"),
+            random = hj.random(), now = hj.now()}
     elseif cmd == "json" then
         return {value = hj.decode(args[2]), empty = hj.array()}
     elseif cmd == "json-stress" then
@@ -141,6 +172,8 @@ class RuntimeTests(unittest.TestCase):
         (modules / "common.lua").write_text("return 'bundled'", encoding="utf-8")
         (modules / "hosts.lua").write_text("return 'bundled hosts'", encoding="utf-8")
         (modules / "cli.lua").write_text("return 'bundled CLI'", encoding="utf-8")
+        for module in ("bridge", "provider", "station", "mcp"):
+            (modules / f"{module}.lua").write_text(f"return 'bundled {module}'", encoding="utf-8")
         self.other_dir = self.root / "other origin"
         (self.other_dir / "lua").mkdir(parents=True)
         (self.other_dir / "lua" / "main.lua").write_text("error('cwd_hijack',0)", encoding="utf-8")
@@ -199,6 +232,8 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(result["seal"], "bundled")
         self.assertEqual(result["hosts"], "bundled hosts")
         self.assertEqual(result["cli"], "bundled CLI")
+        for module in ("bridge", "provider", "station", "mcp"):
+            self.assertEqual(result[module], f"bundled {module}")
         self.assertRegex(result["random"], "^[0-9a-f]{32}$")
         self.assertGreater(result["now"], 1_700_000_000_000)
 
@@ -238,27 +273,30 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(output["array"], [])
         self.assertEqual(output["null"], None)
 
-    def seed_legacy_database(self, journal_mode="delete"):
+    def seed_legacy_database(self, journal_mode="delete", *, version=2):
         self.home.mkdir()
         source = self.home / "post.sqlite3"
         with closing(sqlite3.connect(source)) as database, database:
             database.execute(f"PRAGMA journal_mode={journal_mode}")
             database.execute("CREATE TABLE sample(key TEXT PRIMARY KEY, value TEXT)")
             database.execute("INSERT INTO sample VALUES ('legacy', 'committed')")
-            database.execute("PRAGMA user_version=2")
+            database.execute(f"PRAGMA user_version={version}")
         return source
 
     def test_legacy_requires_explicit_upgrade(self):
-        source = self.seed_legacy_database()
-        before = source.read_bytes()
-        files_before = {file.name for file in self.home.iterdir()}
-        for command in ("read", "init", "try-lock"):
-            with self.subTest(command=command):
-                self.assertEqual(self.run_cli(command, code=1)["error"], "upgrade_required")
-        self.assertEqual(self.run_cli("--operator", "read", code=1)["error"], "upgrade_required")
-        self.assertEqual(self.run_cli("upgrade", code=1)["error"], "operator_required")
-        self.assertEqual(source.read_bytes(), before)
-        self.assertEqual({file.name for file in self.home.iterdir()}, files_before)
+        for version in (2, 3):
+            with self.subTest(version=version):
+                self.home = self.root / f"legacy {version}"
+                source = self.seed_legacy_database(version=version)
+                before = source.read_bytes()
+                files_before = {file.name for file in self.home.iterdir()}
+                for command in ("read", "init", "try-lock"):
+                    with self.subTest(command=command):
+                        self.assertEqual(self.run_cli(command, code=1)["error"], "upgrade_required")
+                self.assertEqual(self.run_cli("--operator", "read", code=1)["error"], "upgrade_required")
+                self.assertEqual(self.run_cli("upgrade", code=1)["error"], "operator_required")
+                self.assertEqual(source.read_bytes(), before)
+                self.assertEqual({file.name for file in self.home.iterdir()}, files_before)
 
     def test_closed_legacy_wal_is_rejected_without_sidecars(self):
         source = self.seed_legacy_database("wal")
@@ -273,7 +311,7 @@ class RuntimeTests(unittest.TestCase):
         with closing(sqlite3.connect(source)) as live:
             live.execute("PRAGMA wal_autocheckpoint=0")
             live.execute("INSERT INTO sample VALUES ('recent', 'committed in WAL')")
-            live.execute("PRAGMA user_version=3")
+            live.execute("PRAGMA user_version=4")
             live.commit()
             self.assertEqual(source.read_bytes(), before)
             self.assertEqual(self.run_cli("read")["rows"], [
@@ -282,20 +320,108 @@ class RuntimeTests(unittest.TestCase):
             ])
 
     def test_legacy_upgrade_persistence_and_idempotency(self):
-        source = self.seed_legacy_database()
-        before = source.read_bytes()
-        self.assertEqual(self.run_cli("--operator", "upgrade", "reject", code=1)["error"], "operator_mismatch")
-        self.assertEqual(source.read_bytes(), before)
-        self.assertEqual(self.run_cli("--operator", "upgrade", "rollback", code=1)["error"], "upgrade_failed")
-        self.assertEqual(source.read_bytes(), before)
-        self.assertEqual(self.run_cli("--operator", "upgrade", "noop", code=1)["error"], "upgrade_incomplete")
-        self.assertEqual(source.read_bytes(), before)
-        self.assertFalse((self.home / "post.sqlite3-wal").exists())
-        self.assertEqual(self.run_cli("--operator", "upgrade"), {"ok": True, "schema": 3, "changed": True})
-        after = source.read_bytes()
-        self.assertEqual(self.run_cli("--operator", "upgrade"), {"ok": True, "schema": 3, "changed": False})
-        self.assertEqual(source.read_bytes(), after)
-        self.assertEqual(self.run_cli("read")["rows"], [{"key": "legacy", "value": "committed"}])
+        for version in (2, 3):
+            with self.subTest(version=version):
+                self.home = self.root / f"legacy {version}"
+                source = self.seed_legacy_database(version=version)
+                before = source.read_bytes()
+                self.assertEqual(self.run_cli("--operator", "upgrade", "reject", code=1)["error"],
+                                 "operator_mismatch")
+                self.assertEqual(source.read_bytes(), before)
+                self.assertEqual(self.run_cli("--operator", "upgrade", "rollback", code=1)["error"],
+                                 "upgrade_failed")
+                self.assertEqual(source.read_bytes(), before)
+                self.assertEqual(self.run_cli("--operator", "upgrade", "noop", code=1)["error"],
+                                 "upgrade_incomplete")
+                self.assertEqual(source.read_bytes(), before)
+                self.assertFalse((self.home / "post.sqlite3-wal").exists())
+                self.assertEqual(self.run_cli("--operator", "upgrade"), {"ok": True, "schema": 4, "changed": True})
+                after = source.read_bytes()
+                self.assertEqual(self.run_cli("--operator", "upgrade"), {"ok": True, "schema": 4, "changed": False})
+                self.assertEqual(source.read_bytes(), after)
+                self.assertEqual(self.run_cli("read")["rows"], [{"key": "legacy", "value": "committed"}])
+
+    def test_platforms_can_list_without_creating_a_database(self):
+        self.assertEqual(self.run_cli("platforms", code=1)["error"], "operator_required")
+        self.assertIs(self.run_cli("--operator", "platforms")["database_open"], False)
+        self.assertFalse(self.home.exists())
+        self.home.mkdir()
+        self.assertIs(self.run_cli("--operator", "platforms")["database_open"], False)
+        self.assertEqual(list(self.home.iterdir()), [])
+        stale_wal = self.home / "post.sqlite3-wal"
+        stale_wal.write_bytes(b"synthetic orphan WAL")
+        self.assertEqual(self.run_cli("--operator", "platforms", code=1)["error"], "database_unavailable")
+        self.assertEqual(list(self.home.iterdir()), [stale_wal])
+
+    def test_platforms_reads_existing_configuration_without_writing(self):
+        source = self.seed_legacy_database(version=4)
+        before = {file.name: file.read_bytes() for file in self.home.iterdir()}
+        info = self.run_cli("--operator", "platforms")
+        self.assertIs(info.get("database_open"), True)
+        self.assertEqual(info["rows"], [{"key": "legacy", "value": "committed"}])
+        self.assertEqual(self.run_cli("--operator", "platforms", "try-write", code=1)["error"], "sql_error")
+        self.assertEqual({file.name: file.read_bytes() for file in self.home.iterdir()}, before)
+        with closing(sqlite3.connect(source)) as database:
+            self.assertEqual(database.execute("PRAGMA journal_mode").fetchone(), ("delete",))
+
+    def test_platforms_refuses_malformed_and_old_configuration(self):
+        for version in (2, 3):
+            with self.subTest(version=version):
+                self.home = self.root / f"platforms legacy {version}"
+                source = self.seed_legacy_database(version=version)
+                before = source.read_bytes()
+                self.assertEqual(self.run_cli("--operator", "platforms", code=1)["error"], "upgrade_required")
+                self.assertEqual({file.name for file in self.home.iterdir()}, {source.name})
+                self.assertEqual(source.read_bytes(), before)
+        self.home = self.root / "empty configuration file"
+        self.home.mkdir()
+        source = self.home / "post.sqlite3"
+        source.touch()
+        self.assertEqual(self.run_cli("--operator", "platforms", code=1)["error"], "schema_incompatible")
+        self.assertEqual(source.read_bytes(), b"")
+
+    def test_adapter_registration(self):
+        self.run_cli("init")
+        self.assertTrue(self.run_cli("adapter-surface")["available"])
+
+    def run_protocol(self, *args, code=0, error=None):
+        process = subprocess.run(
+            self.invocation(*args), env=self.env, cwd=self.other_dir,
+            capture_output=True, timeout=15, check=False,
+        )
+        self.assertEqual(process.returncode, code, (process.stdout, process.stderr))
+        if error is None:
+            self.assertEqual(process.stderr, b"")
+        else:
+            self.assertTrue(process.stderr, (process.stdout, process.stderr))
+            self.assertEqual(json.loads(process.stderr), {"ok": False, "error": error})
+        return [json.loads(line) for line in process.stdout.splitlines()]
+
+    def test_mcp_stdout_contains_only_emitted_protocol(self):
+        self.run_cli("init")
+        expected = [{"jsonrpc": "2.0", "id": 1, "result": {"ready": True}}]
+        self.assertEqual(self.run_protocol("--operator", "mcp"), expected)
+        self.assertEqual(
+            self.run_protocol("--operator", "mcp", "fail-after", code=1, error="fixture_after"), expected,
+        )
+        self.assertEqual(self.run_protocol(
+            "--operator", "mcp", "transaction", code=1, error="transaction_open",
+        ), [])
+        self.assertEqual(self.run_cli("read")["rows"], [])
+
+    def test_mcp_startup_and_opt_in_errors_are_protocol_clean(self):
+        self.assertEqual(
+            self.run_protocol("--operator", "mcp", code=1, error="database_unavailable"), [],
+        )
+        self.run_cli("init")
+        self.assertEqual(self.run_cli("mcp", code=1)["error"], "operator_required")
+        self.assertEqual(self.run_protocol(
+            "--operator", "mcp", "fail-before", code=1, error="fixture_before",
+        ), [])
+        self.assertEqual(self.run_protocol(
+            "--operator", "mcp", "no-mode", code=1, error="mcp_mode_required",
+        ), [])
+        self.assertEqual(self.run_cli("mcp-denied", code=1)["error"], "mcp_mode_denied")
 
     def test_session_registration(self):
         self.run_cli("init")

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
+from urllib.parse import urlsplit
 from zipfile import ZIP_STORED, ZipFile, ZipInfo
 
 
@@ -20,13 +21,21 @@ SOURCE_REQUIRED = {"README.md", MANIFEST, "tools/release.py"}
 RUNTIME_FILES = {"README.md", "tools/codex_probe.py", "tools/codex_roster.py"}
 RUNTIME_LUA = {
     f"lua/{name}.lua"
-    for name in ("cli", "codex", "common", "hosts", "mail", "main", "policy", "registry", "service")
+    for name in (
+        "bridge", "cli", "codex", "common", "hosts", "mail", "main", "mcp", "policy",
+        "provider", "registry", "service", "station",
+    )
 }
 V2_BUILD_RULES = "cmake/HuaijinDependencies.cmake"
 V2_NOTICES = "THIRD_PARTY.md"
 NATIVE_BUILD_FILES = {
-    V2_BUILD_RULES, V2_NOTICES, "CMakeLists.txt", "src/v2/main.c", "src/v2/session.c",
+    V2_BUILD_RULES, V2_NOTICES, "CMakeLists.txt",
+    "src/v2/adapter.c", "src/v2/cage.c", "src/v2/main.c", "src/v2/platforms.c", "src/v2/session.c",
 } | RUNTIME_LUA
+NATIVE_REGRESSION_FILES = {
+    "tests/test_v4_idle.py", "tests/test_v4_reads.py", "tests/test_v4_service_contention.py",
+    "tests/test_v4_writer.py",
+}
 DEPENDENCY_CACHE = (".local", "v2", "deps", "archives")
 DEPENDENCY_DIGEST = {"SHA256": sha256, "SHA3_256": sha3_256}
 DEPENDENCY_NAMES = {"cJSON-1.7.19.tar.gz", "lua-5.5.1.tar.gz", "sqlite-amalgamation-3550000.zip"}
@@ -67,6 +76,10 @@ URL_USERINFO = re.compile(
 QUERY_SECRET = re.compile(
     r"""(?i)[?&](?:api[_-]?key|auth[_-]?token|access[_-]?token|password|token|secret)=([^&#\s"'<>]{6,})"""
 )
+PROVIDER_ENDPOINT = re.compile(
+    r"""(?i)\b(?:hjpost_claude|anthropic)_base_url\b["']?[ \t]*[:=][ \t]*["']?"""
+    r"""(https?://[^\s"'<>\\)\x00-\x1f\x60]+)"""
+)
 RULES = (
     ("credential", re.compile(
         r"(?i)(?<![\w-])(?:sk-[A-Za-z0-9_-]{18,}|gh[pousr]_[A-Za-z0-9]{20,}|"
@@ -80,8 +93,17 @@ RULES = (
         r"file:" r"//(?=[^\s\"'<>])|"
         r"/(?:home|users|root|tmp|private|mnt|media|volumes|workspaces?|opt|var/(?:tmp|folders))/(?=[\w.]))"
     )),
+    ("local-path", re.compile(
+        r"""(?i)\b(?:claude_config_dir|dsh_home|hjpost_dsh_patch)\b["']?[ \t]*[:=][ \t]*["']?"""
+        r"""(?:[a-z]:[\\/]|[\\/]{1,2})(?=[^\s"'<>])"""
+    )),
     ("account-id", re.compile(
         r"(?i)\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b"
+    )),
+    ("session-receipt", re.compile(
+        r"(?i)HJPOST/1[ \t]+(?:(?:ACK|BOUND|CLAIM|SEND)[ \t]+[0-9a-f]{32}[ \t]+|READY[ \t]+)[0-9a-f]{32}(?![0-9a-f])"
+        r"""|\b(?:worker[_-]?epoch|epoch|receipt[_-]?code|nonce|proof)\b["']?"""
+        r"""[ \t]*[:=][ \t]*["']?[0-9a-f]{32}\b"""
     )),
     ("embedded-archive", re.compile(r"(?<![0-9A-Za-z])(?:UEsDB|UEsFB|H4sI|N3q8ry)[A-Za-z0-9+/=]{8,}")),
 )
@@ -97,11 +119,12 @@ def assigned_value(keys):
 VALUE_RULES = (
     ("credential", assigned_value(
         r"api[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|"
-        r"secret[_-]?key|password|passwd|passphrase|credential|token|secret"
+        r"secret[_-]?key|password|passwd|passphrase|credential|token|secret|"
+        r"hjpost_claude_key|(?:anthropic|deepseek)_api_key"
     )),
     ("account-id", assigned_value(
         r"account(?:[_-]?(?:id|domain))?|user[_-]?id|conversation[_-]?id|chat[_-]?id|"
-        r"session[_-]?id|thread[_-]?id|installation[_-]?id"
+        r"session[_-]?id|thread[_-]?id|installation[_-]?id|native[_-]?id"
     )),
     ("transcript", assigned_value(
         r"transcript|raw[_-]?dialogue|conversation[_-]?text|private[_-]?message|message[_-]?content|chat[_-]?content"
@@ -201,6 +224,13 @@ def scan_matches(text, source_kind=""):
         userinfo = match[1]
         if ":" in userinfo or (len(userinfo) >= 6 and not EXAMPLE.match(userinfo)):
             yield "credential", match.start()
+    for match in PROVIDER_ENDPOINT.finditer(text):
+        try:
+            host = urlsplit(match[1]).hostname
+        except ValueError:
+            host = None
+        if not host or not EXAMPLE_DOMAIN.fullmatch(host):
+            yield "private-endpoint", match.start()
     for category, rule in VALUE_RULES:
         for match in rule.finditer(text):
             value = next(group for group in match.groups() if group is not None)
@@ -255,6 +285,12 @@ def scan_binary(name, content):
                 check(content[start:end].decode(encoding, errors="replace"), encoding, "replace", start)
 
 
+def has_native_sources(names):
+    return V2_BUILD_RULES in names or V2_NOTICES in names or any(
+        name.startswith(("src/v2/", "lua/")) for name in names
+    )
+
+
 def collect_sources(root):
     manifest = read_file(root, MANIFEST.split("/"), "manifest", MAX_SOURCE)
     try:
@@ -274,8 +310,13 @@ def collect_sources(root):
         if (name not in ROOT_FILES and not CODE_FILE.fullmatch(name)) or name.lower() in names:
             raise ReleaseError("invalid-manifest", location)
         names[name.lower()] = (name, location)
-    if not SOURCE_REQUIRED <= {name for name, _ in names.values()}:
+    listed = {name for name, _ in names.values()}
+    if not SOURCE_REQUIRED <= listed:
         raise ReleaseError("incomplete-manifest", "manifest")
+    if has_native_sources(listed):
+        missing = (NATIVE_BUILD_FILES | NATIVE_REGRESSION_FILES) - listed
+        if missing:
+            raise ReleaseError("incomplete-manifest", min(missing))
     scan_text(MANIFEST, manifest)
 
     files = {}
@@ -295,14 +336,15 @@ def collect_sources(root):
 
 
 def build_environment():
-    env = os.environ.copy()
+    # Keep the toolchain path, the Windows process environment, and settings
+    # needed for locale and certificate trust when retrieving pinned archives.
+    system_keys = (
+        "PATH", "PATHEXT", "SystemRoot", "SystemDrive", "ComSpec", "WINDIR", "OS",
+        "PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432", "NUMBER_OF_PROCESSORS",
+        "LANG", "LC_ALL", "LC_CTYPE", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    )
+    env = {name: value for name in system_keys if (value := os.environ.get(name)) is not None}
     env.update(TEMP=".", TMP=".", TMPDIR=".", SOURCE_DATE_EPOCH="315532800")
-    for key in (
-        "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "GCC_EXEC_PREFIX", "COMPILER_PATH",
-        "LIBRARY_PATH", "DEPENDENCIES_OUTPUT", "SUNPRO_DEPENDENCIES", "CC", "CFLAGS", "LDFLAGS",
-        "CMAKE_TOOLCHAIN_FILE", "CMAKE_PREFIX_PATH",
-    ):
-        env.pop(key, None)
     return env
 
 
@@ -347,8 +389,6 @@ def verify_cmake_dependencies(root, staging, build_dir, files, dependencies):
 
 
 def build_v2_runtime(root, files, scratch, offline):
-    if not NATIVE_BUILD_FILES <= files.keys():
-        raise ReleaseError("incomplete-manifest", "C23 and Lua runtime files")
     with tempfile.TemporaryDirectory(prefix="build-v2-", dir=scratch) as directory:
         staging = Path(directory)
         for name, content in files.items():
@@ -452,8 +492,8 @@ def build_legacy_runtime(files, scratch):
 def build_runtime(root, files, offline):
     if not RUNTIME_FILES <= files.keys():
         raise ReleaseError("incomplete-manifest", "runtime files")
-    scratch = directory_path(root, [".local", "v3", "package"], "runtime build", create=True)
-    if V2_BUILD_RULES in files or V2_NOTICES in files or any(name.startswith(("src/v2/", "lua/")) for name in files):
+    scratch = directory_path(root, [".local", "v4", "package"], "runtime build", create=True)
+    if has_native_sources(files):
         binaries = build_v2_runtime(root, files, scratch, offline)
         runtime_files = RUNTIME_FILES | RUNTIME_LUA | {V2_NOTICES}
     else:

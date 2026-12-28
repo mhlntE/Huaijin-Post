@@ -8,7 +8,7 @@ from v2_fixture import V2Case, thread_id, thread_row
 
 
 class HostMetadataTests(V2Case):
-    fixture_dir = "../v3/identity"
+    fixture_epoch = "v4"
 
     def roster(self):
         return {row["thread_id"]: row for row in self.run_post("roster")["threads"]}
@@ -81,7 +81,7 @@ return function(args)
     if args[1] == "init" then
         C.tx(function()
             H.install()
-            hj.sql("PRAGMA user_version = 3")
+            hj.sql("PRAGMA user_version = 4")
         end)
     elseif args[1] == "record" then H.record(args[2], args[3], args[4], args[5])
     else error("unknown_command", 0) end

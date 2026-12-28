@@ -1,15 +1,22 @@
-local version = "0.3.0"
-local schema = 3
-local previous_schema = 2
+local version = "0.4.0"
+local schema = 4
+local upgradeable = { [2] = true, [3] = true }
+local station_providers = {antigravity = true, ["claude-code"] = true, dsh = true,
+    ["workbuddy-code"] = true, ["grok-build"] = true, ["claude-cage-code"] = true, ["zcode-cli"] = true}
+local station_fixed_model = {["claude-cage-code"] = true, ["zcode-cli"] = true}
+local mcp_providers = {workbuddy = true, ["claude-desktop"] = true, zcode = true, ["claude-cage"] = true,
+    ["antigravity-desktop"] = true, ["dsh-desktop"] = true, ["grok-desktop"] = true}
 
 local commands = {
-    "help", "version", "init <absolute-workspace> <title-prefix> <profile> [absolute-codex]", "upgrade",
+    "help", "version", "platforms", "init <absolute-workspace> <title-prefix> <profile> [absolute-codex|--local-only]",
+    "upgrade",
     "discover", "roster", "appoint <role> <identity> <thread-uuid> [generation]",
     "revoke <role> <generation>", "bindings", "whoami", "confirm <binding-ref>",
     "send <role> <idempotency-key> <body>", "inbox", "receive <delivery-ref>",
     "ack <delivery-ref> <receipt-code>", "pickup <mail-ref>", "collect <mail-ref> <nonce>",
     "pickup-ack <mail-ref> <nonce> <receipt-code>", "status <mail-ref>", "inspect <mail-ref>",
-    "cli <title> <model> [initial-task]",
+    "cli <title> <model> [initial-task]", "station <provider> <title> <absolute-entry> [model]",
+    "station-resume <thread-id> <absolute-entry>", "mcp <provider> <title> [absolute-new-folder-for-claude-cage]",
     "serve [interval-ms]", "tick", "health", "stop", "agent-guide", "policy-test <mail|binding> [age-ms] [attempts]",
 }
 
@@ -53,6 +60,23 @@ local function assert_operator(C, flag, cfg)
     C.need(flag, "operator_required")
     local thread_id = C.caller()
     if cfg then C.need(thread_id == cfg.operator, "operator_mismatch") end
+end
+
+local function endpoint_title(C, cfg, title)
+    C.need(#title <= 1024 and utf8.len(title) and title:find("[^%s]")
+        and not title:find("[%z\1-\31\127]") and title:sub(1, #cfg.prefix) == cfg.prefix,
+        "invalid_host_title")
+end
+
+local function endpoint_path(C, entry, error_code)
+    local path = entry:gsub("\\", "/")
+    local absolute = path:match("^[A-Za-z]:/[^/]") or path:match("^//[^/]+/[^/]+/[^/]")
+        or (hj.exe_dir:sub(1, 1) == "/" and path:match("^/[^/]"))
+    C.need(absolute and #entry <= 32768 and utf8.len(entry) and not entry:find("[%z\1-\31\127]")
+        and not path:match("^//[?.]/"), error_code)
+    for part in path:gmatch("[^/]+") do
+        C.need(part ~= "." and part ~= "..", error_code)
+    end
 end
 
 local function quote_guide_path(C, path)
@@ -134,13 +158,16 @@ local function agent_guide(C)
     return { guide = template:format(command, command, command, command, command, command, command, command, command) }
 end
 
-local function install_v3(M, H)
-    M.install_v3()
-    H.install()
-    hj.sql("PRAGMA user_version = 3")
+local function install_extensions(M, H, B, current)
+    if current < 3 then
+        M.install_v3()
+        H.install()
+    end
+    B.install()
+    hj.sql("PRAGMA user_version = 4")
 end
 
-local function initialize(C, R, M, S, H, args, flag)
+local function initialize(C, R, M, S, H, B, args, flag)
     local workspace = absolute_workspace(C, args[2])
     local prefix = args[3]
     C.need(#prefix <= 256 and utf8.len(prefix) and prefix:find("[^%s]")
@@ -150,7 +177,16 @@ local function initialize(C, R, M, S, H, args, flag)
     C.need(current == 0 or current == schema, "schema_incompatible")
     local prior = current == schema and config(C) or nil
     assert_operator(C, flag, prior)
-    local cli = args[5] and hj.locate(args[5]) or (prior and prior.cli or hj.locate())
+    local cli
+    if args[5] == "--local-only" then
+        cli = ""
+    elseif args[5] then
+        cli = hj.locate(args[5])
+    elseif prior then
+        cli = prior.cli
+    else
+        cli = hj.locate()
+    end
     return C.tx(function()
         current = schema_version(C)
         if current == schema then
@@ -178,19 +214,19 @@ local function initialize(C, R, M, S, H, args, flag)
         R.install()
         M.install()
         S.install()
-        install_v3(M, H)
+        install_extensions(M, H, B, current)
         return { initialized = true, created = true, schema = schema }
     end)
 end
 
-local function upgrade(C, M, H, flag)
+local function upgrade(C, M, H, B, flag)
     C.need(flag, "operator_required")
     assert_operator(C, flag, config(C))
     hj.lock()
     return C.tx(function()
         assert_operator(C, flag, config(C))
         local current = schema_version(C)
-        C.need(current == previous_schema or current == schema, "schema_incompatible")
+        C.need(upgradeable[current] or current == schema, "schema_incompatible")
         if current == schema then return { schema = schema, changed = false } end
 
         local checks = hj.sql("PRAGMA integrity_check")
@@ -203,22 +239,30 @@ local function upgrade(C, M, H, flag)
             )
         ]])
         C.need(tables and tables.count == 8, "schema_incompatible")
-        local ok = pcall(install_v3, M, H)
+        if current == 3 then
+            local extensions = C.one([[
+                SELECT COUNT(*) AS count FROM sqlite_schema
+                WHERE type = 'table' AND name IN ('mail_pickups', 'managed_hosts')
+            ]])
+            C.need(extensions and extensions.count == 2, "schema_incompatible")
+        end
+        local ok = pcall(install_extensions, M, H, B, current)
         C.need(ok, "upgrade_failed")
         return { schema = schema, changed = true }
     end)
 end
 
-local function mailbox_operations(R, M)
+local function mailbox_operations(R, M, S)
     return {
         whoami = { 0, R.whoami }, confirm = { 1, R.confirm }, send = { 3, M.send },
-        inbox = { 0, M.inbox }, receive = { 1, M.receive }, ack = { 2, M.ack },
-        status = { 1, function(ref) return M.status(ref, false) end },
+        inbox = { 0, function() return S.inbox_status(M.inbox()) end },
+        receive = { 1, M.receive }, ack = { 2, M.ack },
+        status = { 1, function(ref) return S.mail_status(M.status(ref, false)) end },
         pickup = { 1, M.pickup }, collect = { 2, M.collect }, ["pickup-ack"] = { 3, M.pickup_ack },
     }
 end
 
-local function run_cli(C, cfg, args, operations)
+local function run_cli(C, B, cfg, args, operations)
     local L = require("cli")
     local session_thread
     local function call(thread_id, operation, values)
@@ -233,6 +277,7 @@ local function run_cli(C, cfg, args, operations)
         end
         C.need(count == entry[1] and (count > 0 or hj.json(values) == "[]"), "cli_tool_invalid_arguments")
         C.need(C.is_uuid(thread_id) and (session_thread == nil or thread_id == session_thread), "cli_tool_thread")
+        C.need(not B.info(thread_id), "cli_tool_thread")
         session_thread = thread_id
         return C.with_caller(thread_id, function() return entry[2](table.unpack(values, 1, count)) end)
     end
@@ -254,29 +299,42 @@ return function(args)
     end
 
     local C = require("common")
+    if command == "platforms" then
+        arity(args, 1)
+        C.need(flag, "operator_required")
+        if hj.database_open then assert_operator(C, flag, config(C)) end
+        C.need(type(hj.platforms) == "function", "platforms_unavailable")
+        local candidates = hj.platforms()
+        C.need(type(candidates) == "table" and candidates ~= hj.null, "platforms_unavailable")
+        return { platforms = hj.array(candidates) }
+    end
+
     local R = require("registry")
     local M = require("mail")
     local S = require("service")
     local H = require("hosts")
+    local B = require("bridge")
 
     if command == "init" then
         arity(args, 4, 5)
         assert_operator(C, flag)
-        return initialize(C, R, M, S, H, args, flag)
+        return initialize(C, R, M, S, H, B, args, flag)
     elseif command == "upgrade" then
         arity(args, 1)
-        return upgrade(C, M, H, flag)
+        return upgrade(C, M, H, B, flag)
     end
 
     local current = schema_version(C)
-    C.need(current ~= previous_schema, "upgrade_required")
+    C.need(not upgradeable[current], "upgrade_required")
     C.need(current == schema, "schema_incompatible")
     local cfg = config(C)
-    local mailbox = mailbox_operations(R, M)
+    local mailbox = mailbox_operations(R, M, S)
     local operation = mailbox[command]
     if operation then
         arity(args, operation[1] + 1)
         C.need(not flag, "operator_not_applicable")
+        C.need(cfg.cli ~= "", "codex_disabled")
+        C.need(not (C.is_uuid(hj.thread_id) and B.info(hj.thread_id)), "managed_caller_required")
         return operation[2](table.unpack(args, 2))
     end
 
@@ -288,9 +346,34 @@ return function(args)
         bindings = { 1, 1, false, R.bindings },
         cli = { 3, 4, true, function(cfg)
             C.need(flag, "operator_required")
-            return run_cli(C, cfg, args, mailbox)
+            C.need(cfg.cli ~= "", "codex_disabled")
+            return run_cli(C, B, cfg, args, mailbox)
         end },
-        inspect = { 2, 2, true, function() return M.status(args[2], true) end },
+        station = { 4, 5, true, function(cfg)
+            C.need(flag, "operator_required")
+            C.need(station_providers[args[2]], "unsupported_provider")
+            C.need(not station_fixed_model[args[2]] or args[5] == nil, "invalid_model")
+            endpoint_title(C, cfg, args[3])
+            endpoint_path(C, args[4], "invalid_provider_entry")
+            return require("station").run(cfg, args[2], args[3], args[4], args[5])
+        end },
+        ["station-resume"] = { 3, 3, true, function(cfg)
+            C.need(flag, "operator_required")
+            local id = C.uuid(args[2])
+            endpoint_path(C, args[3], "invalid_provider_entry")
+            return require("station").resume(cfg, id, args[3])
+        end },
+        mcp = { 3, 4, true, function(cfg)
+            C.need(flag, "operator_required")
+            C.need(mcp_providers[args[2]], "unsupported_provider")
+            endpoint_title(C, cfg, args[3])
+            if args[4] then
+                C.need(args[2] == "claude-cage", "mcp_folder_not_allowed")
+                endpoint_path(C, args[4], "invalid_cage_folder")
+            end
+            return require("mcp").run(cfg, args[2], args[3], args[4])
+        end },
+        inspect = { 2, 2, true, function() return S.mail_status(M.status(args[2], true)) end },
         serve = { 1, 2, true, function(cfg) return S.serve(cfg, C.integer(args[2] or 1000, 100, 60000)) end },
         tick = { 1, 1, true, function(cfg) return S.tick(cfg) end },
         health = { 1, 1, false, S.health },

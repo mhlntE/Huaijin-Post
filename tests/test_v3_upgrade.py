@@ -11,7 +11,7 @@ from v2_fixture import ROOT, V2Case, final_turn, thread_id, thread_row
 
 
 class UpgradeTest(V2Case):
-    fixture_epoch = "v3"
+    fixture_epoch = "v4"
     fixture_dir = "hub"
     operator = thread_id(9)
 
@@ -67,8 +67,8 @@ class UpgradeTest(V2Case):
         self.assertEqual(self.run_post("upgrade", ok=False)["error"], "operator_required")
         self.assertEqual(self.upgrade(thread=thread_id(8), ok=False)["error"], "operator_mismatch")
         self.assertEqual(self.sql("PRAGMA user_version"), [(2,)])
-        self.assertEqual(self.upgrade(thread=self.operator)["schema"], 3)
-        self.assertEqual(self.sql("PRAGMA user_version"), [(3,)])
+        self.assertEqual(self.upgrade(thread=self.operator)["schema"], 4)
+        self.assertEqual(self.sql("PRAGMA user_version"), [(4,)])
         self.assertEqual({table: self.sql(f"SELECT * FROM {table} ORDER BY rowid")
                           for table in application_tables}, before)
         self.assertEqual(self.sql("SELECT COUNT(*) FROM mail_pickups"), [(0,)])

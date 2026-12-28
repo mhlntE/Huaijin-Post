@@ -35,8 +35,14 @@ function H.annotate(roster_result)
     end
     for _, thread in ipairs(roster_result.threads) do
         local origin = origins[thread.thread_id]
-        thread.platform = origin and origin.platform or "codex"
-        thread.kind = origin and origin.kind or (thread.source == "cli" and "cli" or "unknown")
+        if origin then
+            thread.platform = origin.platform
+            thread.kind = origin.kind
+        else
+            local native = thread.source == "cli" or thread.source == "vscode" or thread.source == "appServer"
+            thread.platform = native and "codex" or "unknown"
+            thread.kind = thread.source == "cli" and "cli" or "unknown"
+        end
     end
     return roster_result
 end

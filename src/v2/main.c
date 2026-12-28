@@ -62,7 +62,7 @@ static BOOL WINAPI signal_stop(DWORD signal)
     return FALSE;
 }
 
-static bool stopping(void)
+bool hj_is_stopping(void)
 {
     return InterlockedCompareExchange(&stop_requested, 0, 0) != 0;
 }
@@ -276,7 +276,7 @@ static void signal_stop(int signal)
     stop_requested = 1;
 }
 
-static bool stopping(void)
+bool hj_is_stopping(void)
 {
     return stop_requested != 0;
 }
@@ -422,15 +422,32 @@ char *hj_join_path(const char *dir, const char *name)
     return path;
 }
 
+bool hj_path_missing(const char *path)
+{
+#ifdef _WIN32
+    wchar_t *wide = hj_widen(path);
+    if (wide == NULL) {
+        return false;
+    }
+    const DWORD attributes = GetFileAttributesW(wide);
+    const DWORD error = GetLastError();
+    free(wide);
+    return attributes == INVALID_FILE_ATTRIBUTES && (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND);
+#else
+    struct stat info;
+    return lstat(path, &info) != 0 && errno == ENOENT;
+#endif
+}
+
 int hj_error(lua_State *L, const char *code)
 {
     lua_pushstring(L, code);
     return lua_error(L);
 }
 
-static int report_error(const char *code)
+static int report_error(FILE *stream, const char *code)
 {
-    printf("{\"ok\":false,\"error\":\"%s\"}\n", code);
+    fprintf(stream, "{\"ok\":false,\"error\":\"%s\"}\n", code);
     return EXIT_FAILURE;
 }
 
@@ -468,6 +485,16 @@ static int lua_now(lua_State *L)
     return 1;
 }
 
+static int lua_mcp_mode(lua_State *L)
+{
+    hj_runtime *runtime = lua_runtime(L);
+    if (!runtime->mcp_requested) {
+        return hj_error(L, "mcp_mode_denied");
+    }
+    runtime->mcp_mode = true;
+    return 0;
+}
+
 static int lua_sleep(lua_State *L)
 {
     int integer;
@@ -476,13 +503,13 @@ static int lua_sleep(lua_State *L)
         return hj_error(L, "invalid_sleep");
     }
     lua_Integer remaining = requested;
-    while (remaining > 0 && !stopping()) {
+    while (remaining > 0 && !hj_is_stopping()) {
         const long slice = remaining > 100 ? 100 : (long)remaining;
 #ifdef _WIN32
         Sleep((DWORD)slice);
 #else
         struct timespec duration = {.tv_sec = 0, .tv_nsec = slice * 1000000L};
-        while (nanosleep(&duration, &duration) != 0 && errno == EINTR && !stopping()) {}
+        while (nanosleep(&duration, &duration) != 0 && errno == EINTR && !hj_is_stopping()) {}
 #endif
         remaining -= slice;
     }
@@ -491,7 +518,7 @@ static int lua_sleep(lua_State *L)
 
 static int lua_stopping(lua_State *L)
 {
-    lua_pushboolean(L, stopping());
+    lua_pushboolean(L, hj_is_stopping());
     return 1;
 }
 
@@ -576,6 +603,7 @@ static const char *permitted_module(const char *name, size_t length)
     static const struct { const char *name; const char *file; } modules[] = {
         {"common", "common.lua"}, {"service", "service.lua"}, {"registry", "registry.lua"},
         {"mail", "mail.lua"}, {"codex", "codex.lua"}, {"cli", "cli.lua"}, {"hosts", "hosts.lua"},
+        {"bridge", "bridge.lua"}, {"provider", "provider.lua"}, {"station", "station.lua"}, {"mcp", "mcp.lua"},
     };
     for (size_t index = 0; index < sizeof(modules) / sizeof(modules[0]); index++) {
         if (length == strlen(modules[index].name) && memcmp(name, modules[index].name, length) == 0) {
@@ -661,14 +689,25 @@ static void register_hj(lua_State *L, hj_runtime *runtime)
     lua_setfield(L, -2, "thread_id");
     lua_pushinteger(L, HJPOST_SCHEMA_VERSION);
     lua_setfield(L, -2, "schema_version");
+    lua_pushboolean(L, runtime->db != NULL);
+    lua_setfield(L, -2, "database_open");
     lua_pushlightuserdata(L, runtime);
     lua_pushcclosure(L, lua_lock, 1);
     lua_setfield(L, -2, "lock");
+    lua_pushlightuserdata(L, runtime);
+    lua_pushcclosure(L, lua_mcp_mode, 1);
+    lua_setfield(L, -2, "mcp_mode");
     hj_register_store(L, runtime);
     hj_register_json(L);
     hj_register_codex(L);
     hj_register_policy(L);
     hj_register_session(L);
+    hj_register_adapter(L, runtime);
+    hj_register_platforms(L);
+#ifdef _WIN32
+    hj_register_cage(L);
+#endif
+    hj_guard_store_io(L, runtime);
     lua_setglobal(L, "hj");
 }
 
@@ -689,7 +728,11 @@ static int run_lua(lua_State *L)
         lua_rawseti(L, -2, (lua_Integer)index + 1);
     }
     lua_call(L, 1, LUA_MULTRET);
-    if (lua_gettop(L) != 1 || !lua_istable(L, 1)) {
+    if (runtime->mcp_requested) {
+        if (!runtime->mcp_mode) {
+            return hj_error(L, "mcp_mode_required");
+        }
+    } else if (lua_gettop(L) != 1 || !lua_istable(L, 1)) {
         return hj_error(L, "lua_result_required");
     }
     if (runtime->db != NULL && !sqlite3_get_autocommit(runtime->db)) {
@@ -698,6 +741,9 @@ static int run_lua(lua_State *L)
     const char *database_error = hj_store_check_complete(runtime);
     if (database_error != NULL) {
         return hj_error(L, database_error);
+    }
+    if (runtime->mcp_mode) {
+        return 0;
     }
     lua_pushliteral(L, "ok");
     lua_pushboolean(L, 1);
@@ -758,10 +804,16 @@ static const char *configure_home(hj_runtime *runtime, const char *explicit_home
         return NULL;
     }
     const bool initializing = strcmp(command, "init") == 0;
-    runtime->db_mode = initializing ? HJ_DB_INIT :
+    const bool inspecting = strcmp(command, "platforms") == 0;
+    runtime->db_mode = initializing ? HJ_DB_INIT : inspecting ? HJ_DB_INSPECT :
                        strcmp(command, "upgrade") == 0 ? HJ_DB_UPGRADE : HJ_DB_OPEN;
-    if (status == DIR_MISSING && (!initializing || !create_directory(runtime->home))) {
-        return initializing ? "invalid_home" : "database_unavailable";
+    if (status == DIR_MISSING) {
+        if (inspecting) {
+            return NULL;
+        }
+        if (!initializing || !create_directory(runtime->home)) {
+            return initializing ? "invalid_home" : "database_unavailable";
+        }
     }
     return hj_store_open(runtime);
 }
@@ -772,7 +824,7 @@ static int execute(int argc, char **argv)
     const char *home = NULL;
     if (argc > 1 && strcmp(argv[1], "--home") == 0) {
         if (argc < 4) {
-            return report_error("usage");
+            return report_error(stdout, "usage");
         }
         home = argv[2];
         first = 3;
@@ -782,7 +834,7 @@ static int execute(int argc, char **argv)
     const int count = argc > first ? argc - first : 1;
     const int command_index = strcmp(values[0], "--operator") == 0 ? 1 : 0;
     if (command_index >= count) {
-        return report_error("usage");
+        return report_error(stdout, "usage");
     }
     const char *command = values[command_index];
     if (strcmp(command, "--help") == 0) {
@@ -790,11 +842,15 @@ static int execute(int argc, char **argv)
     } else if (strcmp(command, "--version") == 0) {
         command = "version";
     }
-    if (strcmp(command, "upgrade") == 0 && command_index == 0) {
-        return report_error("operator_required");
+    const bool mcp_command = strcmp(command, "mcp") == 0;
+    if (command_index == 0 && (mcp_command || strcmp(command, "upgrade") == 0 ||
+                               strcmp(command, "platforms") == 0)) {
+        return report_error(stdout, "operator_required");
     }
+    FILE *error_stream = mcp_command ? stderr : stdout;
     hj_runtime runtime = {
         .exe_dir = directory_of_executable(), .thread_id = environment("CODEX_THREAD_ID"),
+        .mcp_requested = mcp_command,
 #ifndef _WIN32
         .lock_fd = -1,
 #endif
@@ -803,11 +859,11 @@ static int execute(int argc, char **argv)
                           configure_home(&runtime, home, command);
     int status;
     if (startup != NULL) {
-        status = report_error(startup);
+        status = report_error(error_stream, startup);
     } else {
         lua_State *L = luaL_newstate();
         if (L == NULL) {
-            status = report_error("no_memory");
+            status = report_error(error_stream, "no_memory");
         } else {
             const launch args = {
                 .runtime = &runtime, .count = count, .values = values,
@@ -816,7 +872,9 @@ static int execute(int argc, char **argv)
             lua_pushlightuserdata(L, (void *)&args);
             lua_pushcclosure(L, run_lua, 1);
             if (lua_pcall(L, 0, 1, 0) != LUA_OK) {
-                status = report_error(safe_error(L));
+                status = report_error(error_stream, safe_error(L));
+            } else if (runtime.mcp_mode) {
+                status = EXIT_SUCCESS;
             } else {
                 size_t length;
                 const char *output = lua_tolstring(L, -1, &length);
@@ -842,18 +900,18 @@ int main(void)
     int count;
     wchar_t **wide = CommandLineToArgvW(GetCommandLineW(), &count);
     if (wide == NULL) {
-        return report_error("invalid_arguments");
+        return report_error(stdout, "invalid_arguments");
     }
     char **args = calloc((size_t)count, sizeof(*args));
     if (args == NULL) {
         LocalFree(wide);
-        return report_error("no_memory");
+        return report_error(stdout, "no_memory");
     }
     int copied = 0;
     while (copied < count && (args[copied] = narrow(wide[copied])) != NULL) {
         copied++;
     }
-    const int status = copied == count ? execute(count, args) : report_error("invalid_arguments");
+    const int status = copied == count ? execute(count, args) : report_error(stdout, "invalid_arguments");
     for (int index = 0; index < copied; index++) {
         free(args[index]);
     }

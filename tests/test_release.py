@@ -2,6 +2,7 @@
 from pathlib import Path
 import hashlib
 import io
+import json
 import os
 import runpy
 import shutil
@@ -18,9 +19,17 @@ CHECKOUT_FILES = ["README.md", "tools/public-files.txt", "tools/release.py"]
 RUNTIME_TOOLS = ["tools/codex_probe.py", "tools/codex_roster.py"]
 RUNTIME_LUA = [
     f"lua/{name}.lua"
-    for name in ("cli", "codex", "common", "hosts", "mail", "main", "policy", "registry", "service")
+    for name in (
+        "bridge", "cli", "codex", "common", "hosts", "mail", "main", "mcp", "policy",
+        "provider", "registry", "service", "station",
+    )
 ]
-V3_ENTRY_FILES = ("lua/cli.lua", "lua/hosts.lua", "src/v2/session.c")
+V4_LUA = ("lua/bridge.lua", "lua/mcp.lua", "lua/provider.lua", "lua/station.lua")
+V4_ENTRY_FILES = (*V4_LUA, "src/v2/adapter.c", "src/v2/cage.c", "src/v2/platforms.c")
+STORAGE_TEST_FILES = (
+    "tests/test_v4_idle.py", "tests/test_v4_reads.py", "tests/test_v4_service_contention.py",
+    "tests/test_v4_writer.py",
+)
 DEPENDENCY_RULES = "cmake/HuaijinDependencies.cmake"
 DEPENDENCY_ARCHIVES = ("cJSON-1.7.19.tar.gz", "lua-5.5.1.tar.gz", "sqlite-amalgamation-3550000.zip")
 SOURCE = "huaijin-post-source.zip"
@@ -29,7 +38,7 @@ RUNTIME = "huaijin-post-runtime.zip"
 
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
-        fixture_home = PROJECT / ".local" / "v3" / "package"
+        fixture_home = PROJECT / ".local" / "v4" / "package"
         fixture_home.mkdir(parents=True, exist_ok=True)
         self.tmp = tempfile.TemporaryDirectory(dir=fixture_home)
         self.addCleanup(self.tmp.cleanup)
@@ -63,20 +72,29 @@ class ReleaseTests(unittest.TestCase):
             self.write(name, raw)
         return files
 
-    def v3_release_fixture(self):
+    def native_release_fixture(self):
         self.runtime_fixture()
         names = (self.root / "tools/public-files.txt").read_text(encoding="utf-8").splitlines()
         self.manifest([
-            *names, *RUNTIME_LUA, DEPENDENCY_RULES, "CMakeLists.txt", "THIRD_PARTY.md",
-            "src/v2/main.c", "src/v2/session.c",
+            *names, *RUNTIME_LUA, *STORAGE_TEST_FILES, DEPENDENCY_RULES, "CMakeLists.txt", "THIRD_PARTY.md",
+            "src/v2/main.c", "src/v2/session.c", "src/v2/adapter.c", "src/v2/cage.c", "src/v2/platforms.c",
         ])
         for name in RUNTIME_LUA:
             self.write(name, "return {}\n")
+        for name in STORAGE_TEST_FILES:
+            self.write(name, "# Synthetic regression source fixture.\n")
         self.write(DEPENDENCY_RULES, (PROJECT / DEPENDENCY_RULES).read_bytes())
         self.write("CMakeLists.txt", "# Synthetic build metadata.\n")
         self.write("THIRD_PARTY.md", "Public fixture notices.\n")
         self.write("src/v2/main.c", "int main(void) { return 0; }\n")
         self.write("src/v2/session.c", "int fixture_session(void) { return 0; }\n")
+        self.write("src/v2/adapter.c", "int fixture_adapter(void) { return 0; }\n")
+        self.write(
+            "src/v2/cage.c",
+            "#ifdef HJPOST_CAGE_GUEST\n#error Guest mode does not belong in the host target fixture.\n#endif\n"
+            "int fixture_cage(void) { return 0; }\n",
+        )
+        self.write("src/v2/platforms.c", "int fixture_platforms(void) { return 0; }\n")
         self.write("src/main.c", "int main(void) { return 0; }\n")
 
     def release(self, *args):
@@ -155,8 +173,8 @@ class ReleaseTests(unittest.TestCase):
             for name, raw in files.items():
                 self.assertEqual(archive.read(name), raw.replace(b"\r\n", b"\n"))
 
-    def test_pkg01_v3_public_inputs_and_pkg03_lua_scan(self):
-        self.v3_release_fixture()
+    def test_pkg01_v4_public_inputs_and_pkg03_lua_scan(self):
+        self.native_release_fixture()
         snake = "thread_" + "id"
         camel = "thread" + "Id"
         self.write("lua/codex.lua", f"return {{{snake} = row.id, {camel} = target}}\n")
@@ -172,16 +190,19 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn("THIRD_PARTY.md", archive.namelist())
             self.assertEqual([name for name in archive.namelist() if name.startswith("lua/")], RUNTIME_LUA)
             self.assertIn("src/v2/session.c", archive.namelist())
+            self.assertIn("src/v2/adapter.c", archive.namelist())
+            self.assertIn(b"HJPOST_CAGE_GUEST", archive.read("src/v2/cage.c"))
+            self.assertIn("src/v2/platforms.c", archive.namelist())
             self.assertNotIn(".local/邮局测试.db", archive.namelist())
         opaque = "sk-" + "p" * 44
-        self.write("lua/cli.lua", f'local fixture = "{opaque}"\nreturn {{}}\n')
+        self.write("lua/provider.lua", f'local fixture = "{opaque}"\nreturn {{}}\n')
         result = self.release()
         self.assert_withheld(result)
-        self.assertIn("credential at lua/cli.lua:1", result.stderr)
+        self.assertIn("credential at lua/provider.lua:1", result.stderr)
         self.assertNotIn(opaque, result.stdout + result.stderr)
 
     def test_pkg03_v2_source_syntax_keeps_sensitive_literals_blocked(self):
-        self.v3_release_fixture()
+        self.native_release_fixture()
         number = "8" * 12
         self.write("lua/mail.lua", f'return {{thread_id = {number}}}\n')
         result = self.release()
@@ -197,7 +218,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotIn(private, result.stdout + result.stderr)
 
     def test_pkg03_v2_offline_archive_digest_mismatch_blocks_before_build(self):
-        self.v3_release_fixture()
+        self.native_release_fixture()
         cache = ".local/v2/deps/archives/"
         self.write(cache + DEPENDENCY_ARCHIVES[0], b"wrong archive fixture")
         result = self.release("--runtime", "--offline")
@@ -205,34 +226,40 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("dependency-digest", result.stderr)
         self.assertNotIn("wrong archive fixture", result.stdout + result.stderr)
 
-    def test_pkg03_runtime_requires_all_v3_entry_files(self):
-        self.v3_release_fixture()
+    def test_pkg03_both_archives_require_v3_and_v4_entry_files(self):
+        self.native_release_fixture()
         manifest = self.root / "tools/public-files.txt"
         names = manifest.read_text(encoding="utf-8").splitlines()
-        for missing in V3_ENTRY_FILES:
+        for missing in (*V4_ENTRY_FILES, *STORAGE_TEST_FILES, "lua/cli.lua", "lua/hosts.lua", "src/v2/session.c"):
             with self.subTest(missing=missing):
                 self.manifest([name for name in names if name != missing])
+                result = self.release()
+                self.assert_withheld(result, SOURCE)
+                self.assertIn("incomplete-manifest", result.stderr)
                 result = self.release("--runtime", "--offline")
                 self.assert_withheld(result, RUNTIME)
                 self.assertIn("incomplete-manifest", result.stderr)
 
     @unittest.skipUnless(all(shutil.which(tool) for tool in ("cmake", "ninja", "gcc")), "native build tools unavailable")
-    def test_pkg01_v3_synthetic_runtime_cmake_and_archive(self):
-        self.v3_release_fixture()
+    def test_pkg01_v4_synthetic_runtime_cmake_and_archive(self):
+        self.native_release_fixture()
         configure = (PROJECT / "CMakeLists.txt").read_text(encoding="utf-8").partition("\nproject(")[0]
         self.write(
             "CMakeLists.txt",
             configure + "\nproject(runtime_fixture LANGUAGES C)\n"
-            "add_executable(hjpost src/v2/main.c src/v2/session.c)\n"
+            "add_executable(hjpost src/v2/main.c src/v2/session.c src/v2/adapter.c src/v2/cage.c src/v2/platforms.c)\n"
             "add_executable(huaijin-post src/main.c)\n",
         )
         self.write(
             "src/v2/main.c",
-            '#include <stdio.h>\nint fixture_session(void);\n'
-            'int main(void) { puts("fixture-v3"); return fixture_session(); }\n',
+            '#include <stdio.h>\nint fixture_session(void);\nint fixture_adapter(void);\nint fixture_cage(void);\n'
+            'int fixture_platforms(void);\nint main(void) {\n'
+            '    puts("fixture-v4");\n'
+            '    return fixture_session() || fixture_adapter() || fixture_cage() || fixture_platforms();\n'
+            '}\n',
         )
-        self.write("lua/cli.lua", 'return {role = "fixture-cli"}\n')
-        self.write("lua/hosts.lua", 'return {role = "fixture-hosts"}\n')
+        for name in V4_LUA:
+            self.write(name, f'return {{role = "fixture-{Path(name).stem}"}}\n')
         rules = []
         for name in DEPENDENCY_ARCHIVES:
             contents = name.encode("ascii")
@@ -243,19 +270,84 @@ class ReleaseTests(unittest.TestCase):
         self.write("lua/desktop-cache.lua", 'return {private = true}\n')
         payload = self.assert_package(self.release("--runtime", "--offline"), RUNTIME)
         v1_app = "huaijin-post.exe" if os.name == "nt" else "huaijin-post"
-        v3_app = "hjpost.exe" if os.name == "nt" else "hjpost"
+        native_app = "hjpost.exe" if os.name == "nt" else "hjpost"
         unpacked = self.sandbox / "合成运行 包"
         with zipfile.ZipFile(io.BytesIO(payload)) as archive:
             self.assertEqual(archive.namelist(), sorted(
-                ["README.md", "THIRD_PARTY.md", v1_app, v3_app, *RUNTIME_LUA, *RUNTIME_TOOLS]
+                ["README.md", "THIRD_PARTY.md", v1_app, native_app, *RUNTIME_LUA, *RUNTIME_TOOLS]
             ))
-            for name in V3_ENTRY_FILES[:2]:
+            for name in V4_LUA:
                 self.assertEqual(archive.read(name), (self.root / name).read_bytes())
             archive.extractall(unpacked)
-        app = unpacked / v3_app
+        app = unpacked / native_app
         app.chmod(0o755)
         proc = subprocess.run([str(app)], cwd=self.sandbox, capture_output=True, check=True, timeout=10)
-        self.assertEqual(proc.stdout.splitlines(), [b"fixture-v3"])
+        self.assertEqual(proc.stdout.splitlines(), [b"fixture-v4"])
+
+    def test_pkg03_v4_provider_values_and_session_receipts_withhold_publication(self):
+        sample_token = "opaque" + "29" * 12
+        native = "closed-" + "81" * 12
+        private_url = "https://" + "relay-smoke." + "internal"
+        directory = "Y:" + chr(92).join(("", "Users", "虚构", "endpoint"))
+        challenge = "a5" * 16
+        proof = "b6" * 16
+        cases = [
+            ("credential", "HJPOST_CLAUDE_" + "KEY", sample_token),
+            ("credential", "ANTHROPIC_" + "API_KEY", sample_token),
+            ("credential", "DEEPSEEK_" + "API_KEY", sample_token),
+            ("private-endpoint", "HJPOST_CLAUDE_" + "BASE_URL", private_url),
+            ("private-endpoint", "ANTHROPIC_" + "BASE_URL", private_url),
+            ("account-id", "native_" + "id", native),
+            ("local-path", "CLAUDE_" + "CONFIG_DIR", directory),
+            ("local-path", "HJPOST_DSH_" + "PATCH", "/" + "configs" + "/fixture-native/patch.js"),
+            ("session-receipt", "", f"HJPOST/1 ACK {challenge} {proof}"),
+            ("session-receipt", "", f"HJPOST/1 READY {proof}"),
+            ("session-receipt", "receipt_" + "code", proof),
+            ("session-receipt", "worker_" + "epoch", proof),
+        ]
+        public = ("HJPOST_CLAUDE_" + "KEY=example-credential\n"
+                  "HJPOST_CLAUDE_" + "BASE_URL=https://relay.example.invalid\n"
+                  + chr(96) + "ANTHROPIC_" + "BASE_URL=https://relay.example.invalid" + chr(96) + "\n"
+                  "HJPOST_DSH_" + "PATCH=.local/fixture/patch.js\n"
+                  "HJPOST/1 ACK <ref> <proof>\nHJPOST/1 READY <challenge>\n")
+        for category, key, value in cases:
+            with self.subTest(category=category, key=key):
+                self.write("README.md", public)
+                self.assert_package(self.release())
+                marker = f'{key}={value}' if key else value
+                self.write("README.md", "Public title.\n" + marker + "\n")
+                result = self.release()
+                self.assert_withheld(result)
+                self.assertIn(f"{category} at README.md:2", result.stderr)
+                self.assertNotIn(value, result.stdout + result.stderr)
+
+    def test_pkg03_v4_wide_session_receipt_is_rejected_in_binary(self):
+        release = runpy.run_path(str(self.root / "tools" / "release.py"))
+        sample = "HJPOST/1 CLAIM <ref> <proof>".encode("utf-16le")
+        release["scan_binary"]("fixture.exe", b"MZ\x00" + sample)
+        challenge = "a5" * 16
+        proof = "b6" * 16
+        private = f"HJPOST/1 CLAIM {challenge} {proof}".encode("utf-16le")
+        with self.assertRaises(release["ReleaseError"]) as error:
+            release["scan_binary"]("fixture.exe", b"MZ\x00" + private)
+        self.assertEqual(str(error.exception), "session-receipt at fixture.exe:byte 3")
+
+    def test_pkg03_v4_build_does_not_inherit_client_environment(self):
+        release = runpy.run_path(str(self.root / "tools" / "release.py"))
+        seeded = {
+            "HJPOST_CLAUDE_KEY": "fixture-key",
+            "HJPOST_CLAUDE_BASE_URL": "https://fixture.example.invalid",
+            "ANTHROPIC_API_KEY": "fixture-old-key",
+            "DEEPSEEK_API_KEY": "fixture-other-key",
+            "DSH_HOME": "fixture-profile",
+            "HJPOST_DSH_PATCH": "fixture-patch",
+            "COMPILER_PATH": "fixture-untrusted-compiler-path",
+        }
+        with patch.dict(os.environ, seeded):
+            build_env = release["build_environment"]()
+        self.assertFalse(seeded.keys() & build_env.keys())
+        self.assertEqual(build_env["PATH"], os.environ["PATH"])
+        self.assertEqual([build_env[name] for name in ("TEMP", "TMP", "TMPDIR")], [".", ".", "."])
 
     def test_pkg03_secret_markers_withhold_stale_publication_without_leaking(self):
         cases = {
@@ -404,7 +496,7 @@ class ReleaseTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("gcc"), "GCC unavailable for runtime fixture")
     def test_pkg01_runtime_build_rejects_external_project_dependency(self):
         self.runtime_fixture()
-        self.write(".local/v3/package/private.h", '#define FIXTURE_TEXT "not on the public list"\n')
+        self.write(".local/v4/package/private.h", '#define FIXTURE_TEXT "not on the public list"\n')
         self.write("src/main.c", '#include <stdio.h>\n#include "../../private.h"\n'
                    'int main(void) { puts(FIXTURE_TEXT); }\n')
         result = self.release("--runtime")
@@ -496,6 +588,9 @@ class ReleaseTests(unittest.TestCase):
         app.chmod(0o755)
         result = subprocess.run([str(app), "--help"], cwd=self.sandbox, capture_output=True, check=True, timeout=10)
         self.assertIn(b"hjpost", result.stdout)
+        result = subprocess.run([str(app), "--version"], cwd=self.sandbox, capture_output=True, check=True, timeout=10)
+        version = json.loads(result.stdout)
+        self.assertEqual((version["version"], version["schema"]), ("0.4.0", 4))
         for tool in RUNTIME_TOOLS:
             result = subprocess.run(
                 [sys.executable, "-B", str(unpacked / tool), "--help"],
